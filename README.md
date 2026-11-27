@@ -25,7 +25,7 @@ Group, Extension Data và Internal Daemons. Tính năng chính:
   thư mục/file của mình vào danh sách dọn, chọn dọn luôn hoặc dọn tay.
 - **Custom inspectors** — chương trình JavaScript nhỏ (Open As → Custom
   Inspector), chỉ đọc, không mạng, giới hạn 2 giây.
-- **Phím tắt (Shortcuts)** — 10 tác vụ trong app Phím tắt (liệt kê thư mục, lấy/lưu/sao chép/di chuyển/đổi tên/xoá file, dọn bộ nhớ đệm app, sao lưu dữ liệu app). ⚠️ Bản build trên Linux chưa có `Metadata.appintents` nên các tác vụ chưa hiện trong app Phím tắt cho tới khi tạo metadata trên macOS.
+- **Phím tắt (Shortcuts)** — 10 tác vụ trong app Phím tắt (liệt kê thư mục, lấy/lưu/sao chép/di chuyển/đổi tên/xoá file, dọn bộ nhớ đệm app, sao lưu dữ liệu app). Bản build 13 đã có `Metadata.appintents` (tạo trên macOS bằng GitHub Actions) nên các tác vụ hiện trong app Phím tắt.
 - **Biểu tượng từ App Store** — tuỳ chọn, tắt mặc định: lấy icon app khác từ App Store của Apple thay cho biểu tượng giữ chỗ.
 - **Trình sửa Plist / Hex / SQLite**, nén ZIP, tìm trong thư mục, file lớn
   nhất, Get Info (kèm SHA-256), Mục yêu thích, Đã xoá gần đây, trình phát
@@ -82,7 +82,7 @@ Groups, Extension Data and Internal Daemons. Main features:
   to the clean list, always selected or selected by hand.
 - **Custom inspectors** — small JavaScript programs (Open As → Custom
   Inspector), read-only, no network, 2-second limit.
-- **Shortcuts** — 10 actions in the Shortcuts app (list folder, get/save/copy/move/rename/delete files, clean app caches, back up app data). ⚠️ This Linux-built release has no `Metadata.appintents` yet, so the actions do not appear in the Shortcuts app until the metadata is generated on macOS.
+- **Shortcuts** — 10 actions in the Shortcuts app (list folder, get/save/copy/move/rename/delete files, clean app caches, back up app data). Build 13 includes `Metadata.appintents` (generated on macOS via GitHub Actions), so the actions appear in the Shortcuts app.
 - **App Store Icons** — optional, off by default: fetches other apps' icons from Apple's App Store instead of the placeholder.
 - **Plist / Hex / SQLite editors**, ZIP, search inside folders, largest
   files, Get Info (with SHA-256), Favorites, Recently Deleted, media player,
