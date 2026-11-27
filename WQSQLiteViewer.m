@@ -191,9 +191,12 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
     scanner.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
     long long i = 0;
     double d = 0;
-    if (previousType == SQLITE_INTEGER && [scanner scanLongLong:&i] && scanner.isAtEnd) { sqlite3_bind_int64(stmt, index, i); return YES; }
+    // NSScanner clamps an out-of-range integer to LLONG_MAX and says YES:
+    // such a value goes on as a real, as SQLite itself reads the literal.
+    BOOL integer = wq_sqlite_exact_integer(t, &i);
+    if (previousType == SQLITE_INTEGER && integer) { sqlite3_bind_int64(stmt, index, i); return YES; }
     scanner.scanLocation = 0;
-    if ((previousType == SQLITE_FLOAT || previousType == SQLITE_INTEGER) && [scanner scanDouble:&d] && scanner.isAtEnd) {
+    if ((previousType == SQLITE_FLOAT || previousType == SQLITE_INTEGER) && [scanner scanDouble:&d] && scanner.isAtEnd && isfinite(d)) {
         sqlite3_bind_double(stmt, index, d);
         return YES;
     }
@@ -495,6 +498,7 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
     WQSQLiteSnapshot *snapshot = _snapshot;
     NSString *table = _table, *knownAlias = _alias;
     BOOL aliasResolved = _aliasResolved;
+    NSNumber *lastRowid = _rowids.count == _rows.count ? _rowids.lastObject : nil;
     NSString *baseSQL = _sql;
     NSUInteger limit = _limit;
     // The page belongs to the rows shown now: a reset, a delete or an edit
@@ -502,10 +506,17 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
     NSUInteger epoch = _loadEpoch, generation = _generation;
     dispatch_async(snapshot.queue, ^{
         NSString *alias = aliasResolved ? knownAlias : (table ? wq_sqlite_rowid_alias(snapshot.db, table) : nil);
-        // Tables page with LIMIT/OFFSET (with their rowid first, if they have
-        // one); a query (which may be a PRAGMA or EXPLAIN, and can't be
-        // wrapped) runs as typed and stops after `limit` rows.
+        // Tables with a rowid page by it ("after the last row shown", in
+        // rowid order, which is the order a plain scan gives anyway): OFFSET
+        // reads and drops every earlier row again, for each page. Other
+        // tables page with LIMIT/OFFSET; a query (which may be a PRAGMA or
+        // EXPLAIN, and can't be wrapped) runs as typed and stops after
+        // `limit` rows.
+        NSString *after = offset && lastRowid ? [NSString stringWithFormat:@" WHERE %@ > %lld", alias, lastRowid.longLongValue] : @"";
         NSString *sql = limit ? baseSQL
+            : alias && (!offset || lastRowid)
+                    ? [NSString stringWithFormat:@"SELECT %@ AS \"__wq_rowid\", * FROM %@%@ ORDER BY %@ LIMIT %lu", alias,
+                       wq_sqlite_quote_identifier(table), after, alias, (unsigned long)page]
             : alias ? [NSString stringWithFormat:@"SELECT %@ AS \"__wq_rowid\", * FROM %@ LIMIT %lu OFFSET %lu", alias,
                        wq_sqlite_quote_identifier(table), (unsigned long)page, (unsigned long)offset]
                     : [NSString stringWithFormat:@"SELECT * FROM (%@) LIMIT %lu OFFSET %lu", baseSQL, (unsigned long)page, (unsigned long)offset];
@@ -615,6 +626,10 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
     detail.onChange = ^(NSNumber *oldRowid, NSNumber *newRowid, NSArray<NSString *> *values, NSArray<NSNumber *> *types) {
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf) return;
+        // A changed rowid moves the row in the table's order: patching it in
+        // place would make the next page skip one row and repeat this one.
+        // The stale generation makes the list load again when it reappears.
+        if (![oldRowid isEqualToNumber:newRowid]) return;
         NSUInteger at = [strongSelf->_rowids indexOfObject:oldRowid];
         if (at == NSNotFound) return;
         strongSelf->_rowids[at] = newRowid;
@@ -817,6 +832,10 @@ static int wq_sqlite_edit_authorizer(void *__unused context, int action, const c
                 returnsRows = sqlite3_column_count(stmt) > 0;
             }
             sqlite3_finalize(stmt);
+            // After a write, a later statement may only compile once the
+            // earlier ones ran (CREATE TABLE t; INSERT INTO t …): leave its
+            // errors to the run inside the savepoint.
+            if (rc != SQLITE_OK && writes) break;
             if (rc != SQLITE_OK) { error = @(sqlite3_errmsg(db)); break; }
             cursor = tail;
         }
@@ -1019,10 +1038,20 @@ static int wq_sqlite_edit_authorizer(void *__unused context, int action, const c
     [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
     [alert addAction:wq_alert_action(@"Edit", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
         WQSQLiteSnapshot *snapshot = self->_snapshot;
-        dispatch_sync(snapshot.queue, ^{ sqlite3_exec(snapshot.db, "PRAGMA query_only = OFF", NULL, NULL, NULL); });
-        snapshot.editing = YES;
-        [self updateButtons];
-        [self.tableView reloadData];
+        // Not dispatch_sync: the queue may be counting rows of a large
+        // database, and the main thread would wait for all of it. The
+        // counts are stopped (their statement too) and start again after.
+        [self->_counting cancel];
+        dispatch_async(snapshot.queue, ^{
+            sqlite3_exec(snapshot.db, "PRAGMA query_only = OFF", NULL, NULL, NULL);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (snapshot != self->_snapshot) return;
+                snapshot.editing = YES;
+                [self updateButtons];
+                [self.tableView reloadData];
+                [self countRows];
+            });
+        });
     })];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -1098,8 +1127,10 @@ static int wq_sqlite_edit_authorizer(void *__unused context, int action, const c
     _counting = counting;
     __weak typeof(self) weakSelf = self;
     dispatch_async(snapshot.queue, ^{
+        // Lets a cancel end a count(*) that is already running.
+        sqlite3_progress_handler(snapshot.db, 20000, wq_sqlite_cancel_query, (__bridge void *)counting);
         for (NSDictionary *table in tables) {
-            if (!weakSelf || counting.isCancelled) return;
+            if (!weakSelf || counting.isCancelled) break;
             if (![table[@"type"] isEqualToString:@"table"]) continue;
             NSString *sql = [@"SELECT count(*) FROM " stringByAppendingString:wq_sqlite_quote_identifier(table[@"name"])];
             sqlite3_stmt *stmt = NULL;
@@ -1116,6 +1147,7 @@ static int wq_sqlite_edit_authorizer(void *__unused context, int action, const c
                 [strongSelf.tableView reloadData];
             });
         }
+        sqlite3_progress_handler(snapshot.db, 0, NULL, NULL);
     });
 }
 

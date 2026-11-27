@@ -177,7 +177,13 @@ static inline BOOL WQCacheSwapRecover(int library)
             ssize_t n = S_ISLNK(current.st_mode) ? readlinkat(library, "Caches", link, sizeof(link) - 1) : -1;
             if (n < 0) { errno = EEXIST; return NO; }
             link[n] = 0;
-            if (![record[@"Target"] isEqualToString:[NSString stringWithUTF8String:link]]) { errno = EEXIST; return NO; }
+            // The link was created from the target's file-system form, which
+            // decomposes characters (é, ü, Hangul): compare in that form, or a
+            // precomposed target never matches and the swap stays stuck.
+            NSString *recorded = record[@"Target"];
+            BOOL ours = [recorded isEqualToString:[NSString stringWithUTF8String:link] ?: @""] ||
+                (recorded.length && strcmp(link, recorded.fileSystemRepresentation) == 0);
+            if (!ours) { errno = EEXIST; return NO; }
             if (unlinkat(library, "Caches", 0) != 0) return NO;
         }
         if (renameatx_np(library, WQCacheSaved, library, "Caches", RENAME_EXCL) != 0) return NO;
@@ -306,6 +312,53 @@ static inline BOOL WQCacheSwapBegin(int library, NSString *target)
     }
     if (renameatx_np(library, "Caches", library, WQCacheSaved, RENAME_EXCL) != 0) return NO;
     return symlinkat(target.fileSystemRepresentation, library, "Caches") == 0;
+}
+
+// The newest version named by the AltStore source (source.json): the first
+// app's newest entry, "versions"[0]."version" (the format the source is
+// published in), or its own "version" where a source has that instead. A
+// short string; nil for anything else.
+static inline NSString *WQUpdateVersionInSource(NSData *data)
+{
+    if (!data.length) return nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    id apps = [json isKindOfClass:NSDictionary.class] ? json[@"apps"] : nil;
+    id app = [apps isKindOfClass:NSArray.class] && [apps count] ? [apps firstObject] : nil;
+    if (![app isKindOfClass:NSDictionary.class]) return nil;
+    id versions = app[@"versions"];
+    id newest = [versions isKindOfClass:NSArray.class] && [versions count] ? [versions firstObject] : nil;
+    id version = [newest isKindOfClass:NSDictionary.class] ? newest[@"version"] : nil;
+    if (![version isKindOfClass:NSString.class]) version = app[@"version"];
+    if (![version isKindOfClass:NSString.class] || ![version length] || [version length] > 20) return nil;
+    return version;
+}
+
+// "0.9.20" is newer than "0.9.9": the parts compare as numbers.
+static inline BOOL WQVersionIsNewer(NSString *candidate, NSString *mine)
+{
+    return candidate.length && [candidate compare:mine options:NSNumericSearch] == NSOrderedDescending;
+}
+
+// Importing with "Keep Both": the name a -wal/-shm/-journal file must take
+// when its database (same import, set `base`) was imported as `movedName`
+// instead ("db.sqlite" -> "db 2.sqlite" gives "db 2.sqlite-wal"). nil when
+// `name` is the database itself or the database kept its name: then `name`
+// is used as it is.
+static inline NSString *WQSQLiteCompanionNameForMoved(NSString *name, NSString *base, NSString *movedName)
+{
+    if (!movedName.length || !base.length || name.length <= base.length) return nil;
+    if ([[name substringToIndex:base.length] caseInsensitiveCompare:base] != NSOrderedSame) return nil;
+    return [movedName stringByAppendingString:[name substringFromIndex:base.length]];
+}
+
+// Up to `samples` indexes spread over `count` items, each once, in order
+// (2 of 2 gives 0 and 1; 3 of 10 gives 0, 3 and 6).
+static inline NSArray<NSNumber *> *WQSpreadSampleIndexes(NSUInteger count, NSUInteger samples)
+{
+    NSUInteger n = MIN(count, samples);
+    NSMutableArray<NSNumber *> *indexes = [NSMutableArray arrayWithCapacity:n];
+    for (NSUInteger i = 0; i < n; i++) [indexes addObject:@(i * count / n)];
+    return indexes;
 }
 
 static inline BOOL WQAbsolutePathGrammar(NSString *path)

@@ -13,7 +13,7 @@
 
 **NVD Files** là trình quản lý file cho iOS: duyệt file của app, quản lý dữ liệu
 app và dọn bộ nhớ đệm — không cần jailbreak. Bản cá nhân hoá từ
-[WQFiles v0.9.18](https://github.com/kolbicz/WQFiles) của kolbicz, giao diện
+[WQFiles v0.9.30](https://github.com/kolbicz/WQFiles) của kolbicz, giao diện
 tiếng Việt, logo lợn, chỉ giữ 2 ngôn ngữ Việt + Anh.
 
 Nhờ kỹ thuật `worse_query`, app mở được thư mục dữ liệu của các app khác, App
@@ -25,6 +25,8 @@ Group, Extension Data và Internal Daemons. Tính năng chính:
   thư mục/file của mình vào danh sách dọn, chọn dọn luôn hoặc dọn tay.
 - **Custom inspectors** — chương trình JavaScript nhỏ (Open As → Custom
   Inspector), chỉ đọc, không mạng, giới hạn 2 giây.
+- **Phím tắt (Shortcuts)** — 10 tác vụ trong app Phím tắt (liệt kê thư mục, lấy/lưu/sao chép/di chuyển/đổi tên/xoá file, dọn bộ nhớ đệm app, sao lưu dữ liệu app). ⚠️ Bản build trên Linux chưa có `Metadata.appintents` nên các tác vụ chưa hiện trong app Phím tắt cho tới khi tạo metadata trên macOS.
+- **Biểu tượng từ App Store** — tuỳ chọn, tắt mặc định: lấy icon app khác từ App Store của Apple thay cho biểu tượng giữ chỗ.
 - **Trình sửa Plist / Hex / SQLite**, nén ZIP, tìm trong thư mục, file lớn
   nhất, Get Info (kèm SHA-256), Mục yêu thích, Đã xoá gần đây, trình phát
   media, tô sáng cú pháp, chia sẻ qua Wi-Fi, giao diện theo chủ đề.
@@ -32,7 +34,7 @@ Group, Extension Data và Internal Daemons. Tính năng chính:
 ### Cài đặt
 
 1. Tải file `.ipa` ở mục [Releases](https://github.com/nvd29u1/NVD-Files/releases)
-   (bản mới nhất là 2.0).
+   (bản mới nhất là 2.1).
 2. Cài qua **SideStore** bằng chứng chỉ cá nhân của bạn. App cần App Group
    `group.com.NVD.st` (đã có trong entitlements đi kèm mã nguồn).
 3. **Không chạy trong LiveContainer** — app khách trong LiveContainer không có
@@ -68,7 +70,7 @@ Giấy phép **GPL-3.0** (xem file `LICENSE`). Mã nguồn gốc thuộc về ko
 
 **NVD Files** is a file manager for iOS: browse app files, manage app data and
 clean caches — no jailbreak required. A personalised build based on
-[WQFiles v0.9.18](https://github.com/kolbicz/WQFiles) by kolbicz, with a
+[WQFiles v0.9.30](https://github.com/kolbicz/WQFiles) by kolbicz, with a
 Vietnamese interface, a pig logo, and only Vietnamese + English kept.
 
 Built on the `worse_query` technique, it opens other apps' data folders, App
@@ -80,6 +82,8 @@ Groups, Extension Data and Internal Daemons. Main features:
   to the clean list, always selected or selected by hand.
 - **Custom inspectors** — small JavaScript programs (Open As → Custom
   Inspector), read-only, no network, 2-second limit.
+- **Shortcuts** — 10 actions in the Shortcuts app (list folder, get/save/copy/move/rename/delete files, clean app caches, back up app data). ⚠️ This Linux-built release has no `Metadata.appintents` yet, so the actions do not appear in the Shortcuts app until the metadata is generated on macOS.
+- **App Store Icons** — optional, off by default: fetches other apps' icons from Apple's App Store instead of the placeholder.
 - **Plist / Hex / SQLite editors**, ZIP, search inside folders, largest
   files, Get Info (with SHA-256), Favorites, Recently Deleted, media player,
   syntax highlighting, Wi-Fi Sharing, themes.
@@ -87,7 +91,7 @@ Groups, Extension Data and Internal Daemons. Main features:
 ### Installation
 
 1. Download the `.ipa` from
-   [Releases](https://github.com/nvd29u1/NVD-Files/releases) (latest is 2.0).
+   [Releases](https://github.com/nvd29u1/NVD-Files/releases) (latest is 2.1).
 2. Install via **SideStore** with your own personal certificate. The app
    needs the App Group `group.com.NVD.st` (included in the entitlements
    shipped with the source).

@@ -16,6 +16,7 @@
 
 #import <errno.h>
 #import <sys/stat.h>
+#import <sys/xattr.h>
 
 #pragma mark - Cache cleaner
 
@@ -267,8 +268,22 @@ NSDictionary *wq_cache_custom_target_for_path(NSString *path)
     NSString *container = nil;
     NSString *relative = WQCacheCustomRelativeForPath(path, &container);
     if (!relative) return nil;
-    for (NSDictionary *t in wq_cache_custom_targets())
-        if ([t[@"path"] isEqualToString:relative] && [t[@"container"] isEqual:container]) return t;
+    NSArray<NSDictionary *> *sameRelative = [wq_cache_custom_targets() filteredArrayUsingPredicate:
+        [NSPredicate predicateWithBlock:^BOOL(NSDictionary *t, NSDictionary *__unused b) { return [t[@"path"] isEqualToString:relative]; }]];
+    for (NSDictionary *t in sameRelative)
+        if ([t[@"container"] isEqual:container]) return t;
+    if (!sameRelative.count) return nil;
+    // A reinstalled app has a new folder: the entry is the app's, so it is
+    // found by the app's identifier (as the scan does). Called for menus on
+    // the main thread: only what answers at once, no access request.
+    char buf[512];
+    ssize_t len = getxattr(container.fileSystemRepresentation, "com.apple.containermanager.identifier", buf, sizeof(buf) - 1, 0, 0);
+    NSString *bundle = nil;
+    if (len > 0) { buf[len] = 0; bundle = [NSString stringWithUTF8String:buf]; }
+    if (!bundle.length && wq_display_names_loaded()) bundle = wq_bundle_id_for_container(container);
+    if (!bundle.length) return nil;
+    for (NSDictionary *t in sameRelative)
+        if ([t[@"bundle"] isEqualToString:bundle]) return t;
     return nil;
 }
 
@@ -491,10 +506,21 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
 
 @end
 
+// Names a row across scans (the items themselves are rebuilt each time).
+static NSString *WQCacheSelectionKey(WQCacheItem *item)
+{
+    return [NSString stringWithFormat:@"%@\n%@\n%@\n%d", item.containerPath ?: @"", item.bundleID ?: @"",
+            item.customRelative ?: @"", (int)item.crashLogs];
+}
+
 @implementation WQCacheCleanerViewController {
     WQScanTask *_scanTask;
     NSDictionary *_shownScanResult;
     BOOL _selectNextResult;   // the scan finishing right now ran on this screen
+    // Rows the user unchecked by hand. A rescan that starts on its own (after
+    // 10 minutes, after cleaning) must not check them again; a pull to
+    // refresh starts over.
+    NSMutableSet<NSString *> *_handDeselected;
     BOOL _resumeScan;
 
     NSArray<WQCacheItem *> *_items;
@@ -530,6 +556,8 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
     return @{@"rows": saved, @"note": note ?: @""};
 }
 
+- (void)storeIconsChanged:(NSNotification *)note { (void)note; wq_reload_visible_rows(self.tableView); }
+
 - (void)scanTaskChanged:(NSNotification *__unused)notification
 {
     if (_cleaning) return;
@@ -553,7 +581,8 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
             // up to 0.9.10 (#67); historical results (restored after a
             // restart, or finished elsewhere) never restore a destructive
             // selection implicitly.
-            item.selected = _selectNextResult && !item.limited && (!item.customRelative || item.customAutoSelect);
+            item.selected = _selectNextResult && !item.limited && (!item.customRelative || item.customAutoSelect) &&
+                ![_handDeselected containsObject:WQCacheSelectionKey(item)];
             [rows addObject:item];
         }
         _items = rows;
@@ -608,6 +637,7 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
     [self.refreshControl addTarget:self action:@selector(userRefresh) forControlEvents:UIControlEventValueChanged];
     _scanTask = [WQScanTask taskNamed:@"clean"];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(scanTaskChanged:) name:WQScanTaskChangedNotification object:_scanTask];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(storeIconsChanged:) name:WQStoreIconsChangedNotification object:nil];
     [self scanTaskChanged:nil];
     if (!_scanTask.running && !_scanTask.userPaused && (!_scanTask.result || _scanTask.interrupted)) {
         _resumeScan = _scanTask.interrupted;
@@ -731,7 +761,15 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
     }
     wq_enumerate_invalidate();
     wq_display_names_reset_miss();
+    [_handDeselected removeAllObjects];
     [self scan];
+}
+
+- (void)noteSelectionByHand:(WQCacheItem *)item
+{
+    if (!_handDeselected) _handDeselected = [NSMutableSet new];
+    if (item.selected) [_handDeselected removeObject:WQCacheSelectionKey(item)];
+    else [_handDeselected addObject:WQCacheSelectionKey(item)];
 }
 
 // The one refresh after cleaning: the pull to refresh that came in during
@@ -1139,6 +1177,7 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
         return;
     }
     item.selected = !item.selected;
+    [self noteSelectionByHand:item];
     [tableView reloadRowsAtIndexPaths:@[indexPath, [NSIndexPath indexPathForRow:0 inSection:0]]
                      withRowAnimation:UITableViewRowAnimationNone];
     [self updateButtons];
@@ -1192,6 +1231,12 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
                 [weakSelf openFolder:caches.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent title:item.name];
             }]];
         }
+        if (item.bundleID.length) {
+            NSString *bundleID = item.bundleID;
+            [actions insertObject:[UIAction actionWithTitle:WQLocalizedNullable(@"Copy Bundle ID") image:[UIImage systemImageNamed:@"tag"]
+                                                 identifier:nil handler:^(UIAction *__unused a) { UIPasteboard.generalPasteboard.string = bundleID; }]
+                          atIndex:0];
+        }
         return [UIMenu menuWithTitle:item.name children:actions];
     }];
 }
@@ -1225,14 +1270,20 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
 - (void)selectWhere:(BOOL (^)(WQCacheItem *item))rule
 {
     for (WQCacheItem *it in self.visibleItems)
-        if (!it.customRelative || it.customAutoSelect) it.selected = !it.limited && rule(it);
+        if (!it.customRelative || it.customAutoSelect) {
+            it.selected = !it.limited && rule(it);
+            if (!it.limited) [self noteSelectionByHand:it];
+        }
     [self.tableView reloadData];
     [self updateButtons];
 }
 
 - (void)clearSelection
 {
-    for (WQCacheItem *item in _items) item.selected = NO;
+    for (WQCacheItem *item in _items) {
+        item.selected = NO;
+        if (!item.limited) [self noteSelectionByHand:item];
+    }
     [self.tableView reloadData];
     [self updateButtons];
 }

@@ -108,6 +108,9 @@ static NSString *WQThemeIdentifier(NSString *name)
         else if (id_.length && ![id_ hasSuffix:@"-"]) [id_ appendString:@"-"];
     }
     while ([id_ hasSuffix:@"-"]) [id_ deleteCharactersInRange:NSMakeRange(id_.length - 1, 1)];
+    // "Default" and "Color" are the built-in choices' ids: a theme file with
+    // such a name would be saved and listed but could never be the active one.
+    if ([id_ isEqualToString:WQThemeDefault] || [id_ isEqualToString:WQThemeCustomColor]) [id_ appendString:@"-theme"];
     // Names in other scripts: a stable id from the name's hash.
     return id_.length ? id_ : [NSString stringWithFormat:@"theme-%lx", (unsigned long)name.hash];
 }
@@ -308,7 +311,7 @@ UIColor *wq_theme_accent(void)
     return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
         WQTheme *theme = wq_active_theme();
         UIColor *accent = [theme appearanceDark:traits.userInterfaceStyle == UIUserInterfaceStyleDark].accent;
-        return accent ?: [UIColor colorWithRed:121.0/255.0 green:26.0/255.0 blue:60.0/255.0 alpha:1.0];  // NVD 2.0: was blue
+        return accent ?: [UIColor colorWithRed:121.0/255.0 green:26.0/255.0 blue:60.0/255.0 alpha:1.0];  // NVD 2.1: was blue
     }];
 }
 
@@ -451,7 +454,7 @@ typedef NS_ENUM(NSInteger, WQThemeSection) { WQThemeSectionThemes, WQThemeSectio
             UIColorWell *well = [[UIColorWell alloc] initWithFrame:CGRectMake(0, 0, 32, 32)];
             well.supportsAlpha = NO;
             well.title = WQLocalized(@"Custom Color");
-            well.selectedColor = wq_prism_background_color() ?: [UIColor colorWithRed:121.0/255.0 green:26.0/255.0 blue:60.0/255.0 alpha:1.0];  // NVD 2.0: was blue
+            well.selectedColor = wq_prism_background_color() ?: [UIColor colorWithRed:121.0/255.0 green:26.0/255.0 blue:60.0/255.0 alpha:1.0];  // NVD 2.1: was blue
             [well addAction:[UIAction actionWithHandler:^(UIAction *action) {
                 wq_set_prism_background_color(((UIColorWell *)action.sender).selectedColor);
                 wq_set_active_theme_id(WQThemeCustomColor);
@@ -555,6 +558,14 @@ typedef NS_ENUM(NSInteger, WQThemeSection) { WQThemeSectionThemes, WQThemeSectio
     UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[file] applicationActivities:nil];
     share.popoverPresentationController.sourceView = source ?: self.view;
     share.popoverPresentationController.sourceRect = source ? source.bounds : CGRectMake(CGRectGetMidX(self.view.bounds), 80, 1, 1);
+    // An exported theme sits in its own temporary folder: gone once shared
+    // or cancelled (the launch sweep catches what a kill leaves).
+    NSString *exportDir = file.path.stringByDeletingLastPathComponent;
+    if ([exportDir.lastPathComponent hasPrefix:@"WQTheme-"] && [exportDir.stringByStandardizingPath hasPrefix:NSTemporaryDirectory().stringByStandardizingPath]) {
+        share.completionWithItemsHandler = ^(UIActivityType __unused type, BOOL __unused completed, NSArray *__unused items, NSError *__unused error) {
+            [NSFileManager.defaultManager removeItemAtPath:exportDir error:nil];
+        };
+    }
     [self presentViewController:share animated:YES completion:nil];
 }
 
@@ -564,8 +575,9 @@ typedef NS_ENUM(NSInteger, WQThemeSection) { WQThemeSectionThemes, WQThemeSectio
     [alert addTextFieldWithConfigurationHandler:^(UITextField *field) { field.text = WQLocalized(@"My Theme"); }];
     [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
     __weak typeof(self) weakSelf = self;
+    __weak UIAlertController *weakAlert = alert;   // the action belongs to the alert
     [alert addAction:wq_alert_action(@"Export", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
-        NSString *name = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *name = [weakAlert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (!name.length) name = WQLocalized(@"My Theme");
         if (name.length > 40) name = [name substringToIndex:40];
         NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"WQTheme-" stringByAppendingString:NSUUID.UUID.UUIDString]];

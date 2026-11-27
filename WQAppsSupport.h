@@ -27,7 +27,9 @@ static inline BOOL WQAppsSupportBundleIDValid(NSString *bundleID)
         bad = [[NSCharacterSet characterSetWithCharactersInString:
                 @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_"] invertedSet];
     });
-    return [bundleID containsString:@"."] && [bundleID rangeOfCharacterFromSet:bad].location == NSNotFound;
+    // No dot required: some older App Store apps have one-word bundle ids
+    // (Pinterest's is "pinterest"); the characters above keep it a safe folder name.
+    return [bundleID rangeOfCharacterFromSet:bad].location == NSNotFound;
 }
 
 static inline BOOL WQAppsSupportIsInteger(id value)
@@ -132,6 +134,19 @@ static inline BOOL WQAppsSupportIsUnsupportedSpecial(mode_t mode)
     return S_ISSOCK(mode) || S_ISFIFO(mode) || S_ISCHR(mode) || S_ISBLK(mode);
 }
 
+// Every item below `path`, relative to it, in one fixed order: the tree
+// signatures hash items in this order, so it must not depend on the disk's.
+static inline NSArray<NSString *> *WQAppsSupportSortedRelativePaths(NSString *path)
+{
+    NSMutableArray<NSString *> *relativePaths = [NSMutableArray new];
+    @autoreleasepool {
+        for (NSString *relative in [NSFileManager.defaultManager enumeratorAtPath:path])
+            [relativePaths addObject:relative];
+    }
+    [relativePaths sortUsingSelector:@selector(compare:)];
+    return relativePaths;
+}
+
 // Deterministic SHA-256 over length-prefixed tree metadata. `includeIdentity`
 // adds inode/mtime/ctime for source-stability checks; the shape variant omits
 // them and is suitable for comparing a source with its copy. A digest keeps
@@ -162,54 +177,63 @@ static inline NSString *WQAppsSupportTreeSignatureOmitting(NSString *path, BOOL 
     }
     if (exists) *exists = YES;
 
-    NSMutableArray<NSString *> *relativePaths = [NSMutableArray new];
-    for (NSString *relative in [NSFileManager.defaultManager enumeratorAtPath:path])
-        [relativePaths addObject:relative];
-    [relativePaths sortUsingSelector:@selector(compare:)];
+    NSArray<NSString *> *relativePaths = WQAppsSupportSortedRelativePaths(path);
 
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
+    // A pool per item: a restore walks trees of 100k+ files several times in
+    // one block. The error leaves the pool in a strong local.
+    NSString *failure = nil;
+    int failureErrno = 0;
     for (NSString *relative in relativePaths) {
-        NSString *item = [path stringByAppendingPathComponent:relative];
-        struct stat itemStat;
-        if (lstat(item.fileSystemRepresentation, &itemStat) != 0) {
-            if (errorOut) *errorOut = [NSString stringWithFormat:@"Cannot inspect %@", relative];
-            return nil;
-        }
-        if (WQAppsSupportIsUnsupportedSpecial(itemStat.st_mode)) {
-            if (omitted) (*omitted)++;
-            continue;
-        }
-        unsigned type = (unsigned)(itemStat.st_mode & S_IFMT);
-        const char *name = relative.UTF8String;
-        NSUInteger nameLength = name ? strlen(name) : 0;
-        if (!name) {
-            if (errorOut) *errorOut = [NSString stringWithFormat:@"Cannot encode %@", relative];
-            return nil;
-        }
-        uint8_t tag = includeIdentity ? 'I' : 'S';
-        CC_SHA256_Update(&ctx, &tag, 1);
-        WQAppsSupportHashBlob(&ctx, name, nameLength);
-        WQAppsSupportHashU64(&ctx, type);
-        WQAppsSupportHashU64(&ctx, (uint64_t)(itemStat.st_mode & 07777));
-        if (includeIdentity) {
-            WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_ino);
-            WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_size);
-            WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_mtimespec.tv_sec);
-            WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_mtimespec.tv_nsec);
-            WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_ctimespec.tv_sec);
-            WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_ctimespec.tv_nsec);
-        } else if (type == S_IFREG) {
-            WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_size);
-        } else if (type == S_IFLNK) {
-            char target[PATH_MAX];
-            ssize_t length = readlink(item.fileSystemRepresentation, target, sizeof(target) - 1);
-            if (length < 0 || length >= (ssize_t)sizeof(target) - 1) {
-                if (errorOut) *errorOut = [NSString stringWithFormat:@"Cannot inspect link %@", relative];
-                return nil;
+        @autoreleasepool {
+            NSString *item = [path stringByAppendingPathComponent:relative];
+            struct stat itemStat;
+            if (lstat(item.fileSystemRepresentation, &itemStat) != 0) {
+                failure = [NSString stringWithFormat:@"Cannot inspect %@", relative];
+                break;
             }
-            WQAppsSupportHashBlob(&ctx, target, (NSUInteger)length);
+            if (WQAppsSupportIsUnsupportedSpecial(itemStat.st_mode)) {
+                if (omitted) (*omitted)++;
+                continue;
+            }
+            unsigned type = (unsigned)(itemStat.st_mode & S_IFMT);
+            const char *name = relative.UTF8String;
+            NSUInteger nameLength = name ? strlen(name) : 0;
+            if (!name) {
+                failure = [NSString stringWithFormat:@"Cannot encode %@", relative];
+                break;
+            }
+            uint8_t tag = includeIdentity ? 'I' : 'S';
+            CC_SHA256_Update(&ctx, &tag, 1);
+            WQAppsSupportHashBlob(&ctx, name, nameLength);
+            WQAppsSupportHashU64(&ctx, type);
+            WQAppsSupportHashU64(&ctx, (uint64_t)(itemStat.st_mode & 07777));
+            if (includeIdentity) {
+                WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_ino);
+                WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_size);
+                WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_mtimespec.tv_sec);
+                WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_mtimespec.tv_nsec);
+                WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_ctimespec.tv_sec);
+                WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_ctimespec.tv_nsec);
+            } else if (type == S_IFREG) {
+                WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_size);
+            } else if (type == S_IFLNK) {
+                char target[PATH_MAX];
+                ssize_t length = readlink(item.fileSystemRepresentation, target, sizeof(target) - 1);
+                if (length < 0 || length >= (ssize_t)sizeof(target) - 1) {
+                    failure = [NSString stringWithFormat:@"Cannot inspect link %@", relative];
+                    break;
+                }
+                WQAppsSupportHashBlob(&ctx, target, (NSUInteger)length);
+            }
         }
+        if (failure) break;
+    }
+    if (failure) {
+        if (errorOut) *errorOut = failure;
+        if (failureErrno) errno = failureErrno;
+        return nil;
     }
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(digest, &ctx);
@@ -249,75 +273,84 @@ static inline NSString *WQAppsSupportTreeContentSignature(NSString *path, BOOL *
     }
     if (exists) *exists = YES;
 
-    NSMutableArray<NSString *> *relativePaths = [NSMutableArray new];
-    for (NSString *relative in [NSFileManager.defaultManager enumeratorAtPath:path])
-        [relativePaths addObject:relative];
-    [relativePaths sortUsingSelector:@selector(compare:)];
+    NSArray<NSString *> *relativePaths = WQAppsSupportSortedRelativePaths(path);
 
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     uint8_t buffer[65536];
+    // A pool per item: a restore walks trees of 100k+ files several times in
+    // one block. The error leaves the pool in a strong local.
+    NSString *failure = nil;
+    int failureErrno = 0;
     for (NSString *relative in relativePaths) {
-        NSString *item = [path stringByAppendingPathComponent:relative];
-        struct stat itemStat;
-        if (lstat(item.fileSystemRepresentation, &itemStat) != 0) {
-            if (errorOut) *errorOut = [NSString stringWithFormat:@"Cannot inspect %@", relative];
-            return nil;
-        }
-        const char *name = relative.UTF8String;
-        if (!name) {
-            if (errorOut) *errorOut = [NSString stringWithFormat:@"Cannot encode %@", relative];
-            return nil;
-        }
-        uint8_t tag = 'C';
-        CC_SHA256_Update(&ctx, &tag, 1);
-        WQAppsSupportHashBlob(&ctx, name, strlen(name));
-        WQAppsSupportHashU64(&ctx, (uint64_t)(itemStat.st_mode & S_IFMT));
-        WQAppsSupportHashU64(&ctx, (uint64_t)(itemStat.st_mode & 07777));
-        WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_size);
-        if (S_ISREG(itemStat.st_mode)) {
-            int fd = open(item.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-            if (fd < 0) {
-                if (errorOut) *errorOut = [NSString stringWithFormat:@"Cannot read %@", relative];
-                return nil;
+        @autoreleasepool {
+            NSString *item = [path stringByAppendingPathComponent:relative];
+            struct stat itemStat;
+            if (lstat(item.fileSystemRepresentation, &itemStat) != 0) {
+                failure = [NSString stringWithFormat:@"Cannot inspect %@", relative];
+                break;
             }
-            struct stat after;
-            BOOL ok = fstat(fd, &after) == 0 && S_ISREG(after.st_mode) &&
-                after.st_dev == itemStat.st_dev && after.st_ino == itemStat.st_ino;
-            for (;;) {
-                if (!ok) break;
-                ssize_t n = read(fd, buffer, sizeof(buffer));
-                if (n < 0) {
-                    if (errno == EINTR) continue;
-                    ok = NO;
+            const char *name = relative.UTF8String;
+            if (!name) {
+                failure = [NSString stringWithFormat:@"Cannot encode %@", relative];
+                break;
+            }
+            uint8_t tag = 'C';
+            CC_SHA256_Update(&ctx, &tag, 1);
+            WQAppsSupportHashBlob(&ctx, name, strlen(name));
+            WQAppsSupportHashU64(&ctx, (uint64_t)(itemStat.st_mode & S_IFMT));
+            WQAppsSupportHashU64(&ctx, (uint64_t)(itemStat.st_mode & 07777));
+            WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_size);
+            if (S_ISREG(itemStat.st_mode)) {
+                int fd = open(item.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                if (fd < 0) {
+                    failure = [NSString stringWithFormat:@"Cannot read %@", relative];
                     break;
                 }
-                if (n == 0) break;
-                CC_SHA256_Update(&ctx, buffer, (CC_LONG)n);
+                struct stat after;
+                BOOL ok = fstat(fd, &after) == 0 && S_ISREG(after.st_mode) &&
+                    after.st_dev == itemStat.st_dev && after.st_ino == itemStat.st_ino;
+                for (;;) {
+                    if (!ok) break;
+                    ssize_t n = read(fd, buffer, sizeof(buffer));
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        ok = NO;
+                        break;
+                    }
+                    if (n == 0) break;
+                    CC_SHA256_Update(&ctx, buffer, (CC_LONG)n);
+                }
+                struct stat finalStat;
+                if (ok && (fstat(fd, &finalStat) != 0 ||
+                           finalStat.st_size != itemStat.st_size ||
+                           finalStat.st_mtimespec.tv_sec != itemStat.st_mtimespec.tv_sec ||
+                           finalStat.st_mtimespec.tv_nsec != itemStat.st_mtimespec.tv_nsec ||
+                           finalStat.st_ctimespec.tv_sec != itemStat.st_ctimespec.tv_sec ||
+                           finalStat.st_ctimespec.tv_nsec != itemStat.st_ctimespec.tv_nsec)) ok = NO;
+                int err = errno;
+                close(fd);
+                if (!ok) {
+                    failure = [NSString stringWithFormat:@"%@ changed while it was read", relative];
+                    failureErrno = err;
+                    break;
+                }
+            } else if (S_ISLNK(itemStat.st_mode)) {
+                char target[PATH_MAX];
+                ssize_t length = readlink(item.fileSystemRepresentation, target, sizeof(target) - 1);
+                if (length < 0 || length >= (ssize_t)sizeof(target) - 1) {
+                    failure = [NSString stringWithFormat:@"Cannot inspect link %@", relative];
+                    break;
+                }
+                WQAppsSupportHashBlob(&ctx, target, (NSUInteger)length);
             }
-            struct stat finalStat;
-            if (ok && (fstat(fd, &finalStat) != 0 ||
-                       finalStat.st_size != itemStat.st_size ||
-                       finalStat.st_mtimespec.tv_sec != itemStat.st_mtimespec.tv_sec ||
-                       finalStat.st_mtimespec.tv_nsec != itemStat.st_mtimespec.tv_nsec ||
-                       finalStat.st_ctimespec.tv_sec != itemStat.st_ctimespec.tv_sec ||
-                       finalStat.st_ctimespec.tv_nsec != itemStat.st_ctimespec.tv_nsec)) ok = NO;
-            int err = errno;
-            close(fd);
-            if (!ok) {
-                if (errorOut) *errorOut = [NSString stringWithFormat:@"%@ changed while it was read", relative];
-                errno = err;
-                return nil;
-            }
-        } else if (S_ISLNK(itemStat.st_mode)) {
-            char target[PATH_MAX];
-            ssize_t length = readlink(item.fileSystemRepresentation, target, sizeof(target) - 1);
-            if (length < 0 || length >= (ssize_t)sizeof(target) - 1) {
-                if (errorOut) *errorOut = [NSString stringWithFormat:@"Cannot inspect link %@", relative];
-                return nil;
-            }
-            WQAppsSupportHashBlob(&ctx, target, (NSUInteger)length);
         }
+        if (failure) break;
+    }
+    if (failure) {
+        if (errorOut) *errorOut = failure;
+        if (failureErrno) errno = failureErrno;
+        return nil;
     }
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(digest, &ctx);
@@ -386,14 +419,112 @@ static inline BOOL WQAppsSupportJournalAllowsNewRestore(WQAppsSupportJournalStat
     return YES;
 }
 
+// What launch recovery does with an Active journal before trying a rollback.
+// A journal that can never be recovered must not stay: while it exists every
+// restore of every app is refused.
+typedef NS_ENUM(NSInteger, WQAppsSupportJournalFate) {
+    WQAppsSupportJournalRecover = 0,        // roll back from the safety backup
+    WQAppsSupportJournalSetAside,           // fields unusable: rename it, keep the file
+    WQAppsSupportJournalCloseNoContainer,   // the app was removed or reinstalled
+    WQAppsSupportJournalCloseNoSafety,      // the safety backup was deleted
+};
+
+static inline WQAppsSupportJournalFate WQAppsSupportJournalFateFor(BOOL fieldsValid, BOOL containerGone, BOOL safetyMissing)
+{
+    if (!fieldsValid) return WQAppsSupportJournalSetAside;
+    if (containerGone) return WQAppsSupportJournalCloseNoContainer;
+    if (safetyMissing) return WQAppsSupportJournalCloseNoSafety;
+    return WQAppsSupportJournalRecover;
+}
+
+// Whether restoring a backup empties a part the backup doesn't hold. WQ Files'
+// own backups record every part the app had, so a missing part means "the app
+// had none". An imported ZIP or .adbk only says "not included".
+static inline BOOL WQAppsSupportRestorePurgesMissingPart(NSString *reason)
+{
+    return ![reason isKindOfClass:NSString.class] || ![reason isEqualToString:@"Imported"];
+}
+
 #pragma mark - Import as Backup
+
+// Apps Manager backups (.adbk, a ZIP; issue #19): Binfo.plist (id,
+// displayName, date) next to the app's data folder, which is named after the
+// bundle ID, plus ___groups___ (its App Group folders), __private_info
+// (keychain items, encrypted by Apps Manager) and __pasteboards__.
+static NSString *const kWQADBKInfo = @"Binfo.plist";
+static NSString *const kWQADBKGroups = @"___groups___";
+static NSString *const kWQADBKKeychain = @"__private_info";
+
+static inline BOOL WQAppsSupportIsRegularFile(NSString *path)
+{
+    struct stat st;
+    return lstat(path.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static inline BOOL WQAppsSupportIsDirectory(NSString *path)
+{
+    struct stat st;
+    return lstat(path.fileSystemRepresentation, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+// The `id` in dir's Binfo.plist: a bundle ID, the invalid value as text in
+// *invalid, or nil when dir holds no Apps Manager backup.
+static inline NSString *WQAppsSupportADBKBundle(NSString *dir, NSString **invalid)
+{
+    if (invalid) *invalid = nil;
+    NSString *info = [dir stringByAppendingPathComponent:kWQADBKInfo];
+    if (!WQAppsSupportIsRegularFile(info)) return nil;
+    NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:info];
+    id value = [plist isKindOfClass:NSDictionary.class] ? plist[@"id"] : nil;
+    if (!value) return nil;
+    if (WQAppsSupportBundleIDValid(value)) return value;
+    if (invalid) *invalid = [value isKindOfClass:NSString.class] ? value : [value description];
+    return nil;
+}
+
+// The folder holding the Apps Manager backup that `root` came from (root's
+// parent, inside the picked `top`), or nil for any other import.
+static inline NSString *WQAppsSupportADBKDir(NSString *top, NSString *root)
+{
+    if (![root hasPrefix:[top stringByAppendingString:@"/"]]) return nil;
+    NSString *parent = root.stringByDeletingLastPathComponent;
+    return WQAppsSupportIsRegularFile([parent stringByAppendingPathComponent:kWQADBKInfo]) ? parent : nil;
+}
+
+// The App Group folders an Apps Manager backup holds; an import leaves them
+// out (a WQ Files backup is the app's own data folder).
+static inline NSArray<NSString *> *WQAppsSupportADBKGroups(NSString *adbkDir)
+{
+    NSMutableArray *groups = [NSMutableArray new];
+    NSString *dir = [adbkDir stringByAppendingPathComponent:kWQADBKGroups];
+    for (NSString *name in [[NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
+        if (![name hasPrefix:@"."] && WQAppsSupportIsDirectory([dir stringByAppendingPathComponent:name])) [groups addObject:name];
+    }
+    return groups;
+}
+
+// Whether an Apps Manager backup holds keychain items (encrypted, so they
+// can't be imported).
+static inline BOOL WQAppsSupportADBKHasKeychain(NSString *adbkDir)
+{
+    return WQAppsSupportIsRegularFile([adbkDir stringByAppendingPathComponent:kWQADBKKeychain]);
+}
 
 // The folder inside an import that holds Documents and/or Library: the
 // picked folder itself, or the shallowest one below it (a shared backup ZIP
 // or another tool's export usually wraps them in a folder). Several at the
-// same depth are ambiguous.
+// same depth are ambiguous. In an Apps Manager backup it is the folder its
+// Binfo.plist names, never one of its App Group folders.
 static inline NSString *WQAppsSupportImportRoot(NSString *dir, NSString **error)
 {
+    NSString *adbkBundle = WQAppsSupportADBKBundle(dir, NULL);
+    if (adbkBundle) {
+        NSString *data = [dir stringByAppendingPathComponent:adbkBundle];
+        if (WQAppsSupportIsDirectory([data stringByAppendingPathComponent:@"Documents"]) ||
+            WQAppsSupportIsDirectory([data stringByAppendingPathComponent:@"Library"])) return data;
+        if (error) *error = [NSString stringWithFormat:NSLocalizedString(@"This Apps Manager backup has no Documents or Library folder for %@.", nil), adbkBundle];
+        return nil;
+    }
     NSFileManager *fm = NSFileManager.defaultManager;
     NSArray<NSString *> *level = @[dir];
     for (int depth = 0; depth <= 3 && level.count; depth++) {
@@ -450,6 +581,20 @@ static inline NSArray<NSString *> *WQAppsSupportImportDeclaredBundles(NSString *
         }
         if (![ids containsObject:value]) [ids addObject:value];
     }
+    return ids;
+}
+
+// As WQAppsSupportImportDeclaredBundles, plus the `id` of the Apps Manager
+// backup (Binfo.plist) that `root` came from inside the picked `top`.
+static inline NSArray<NSString *> *WQAppsSupportImportDeclaredBundlesIn(NSString *top, NSString *root, NSString **invalid)
+{
+    NSMutableArray<NSString *> *ids = [WQAppsSupportImportDeclaredBundles(root, invalid) mutableCopy];
+    NSString *adbkDir = WQAppsSupportADBKDir(top, root);
+    if (!adbkDir) return ids;
+    NSString *adbkInvalid = nil;
+    NSString *adbk = WQAppsSupportADBKBundle(adbkDir, &adbkInvalid);
+    if (adbkInvalid && invalid && !*invalid) *invalid = adbkInvalid;
+    if (adbk && ![ids containsObject:adbk]) [ids addObject:adbk];
     return ids;
 }
 

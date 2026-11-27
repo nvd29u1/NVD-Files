@@ -31,6 +31,12 @@
 #import <unistd.h>
 #import <xpc/xpc.h>
 
+WQ_DEFINE_LOCK(wq_group_roots_lock)
+WQ_DEFINE_LOCK(wq_recovery_log_lock)
+WQ_DEFINE_LOCK(wq_api_labels_lock)
+WQ_DEFINE_LOCK(wq_full_scan_stop_lock)
+WQ_DEFINE_LOCK(wq_label_report_lock)
+
 @implementation WQScanCancellation {
     _Atomic BOOL _cancelled;
 }
@@ -76,6 +82,12 @@ BOOL wq_scan_wait(WQScanCancellation *cancellation)
 
 static NSMutableString *gLog;
 static NSLock *gLogLock;
+static NSUInteger gLogDropped;   // lines removed from the start, under gLogLock
+#ifdef WQ_ACCESS_TESTING
+static const NSUInteger kWQLogMaxLength = 4096;
+#else
+static const NSUInteger kWQLogMaxLength = 1024 * 1024;
+#endif
 
 void wq_log(NSString *format, ...)
 {
@@ -91,6 +103,14 @@ void wq_log(NSString *format, ...)
     NSLog(@"[nvdfiles] %@", line);
     [gLogLock lock];
     [gLog appendFormat:@"%@\n", line];
+    // Bounded: a long session (or a loop of handled errors) must not grow
+    // the log without end. The oldest lines go, whole lines only.
+    if (gLog.length > kWQLogMaxLength + kWQLogMaxLength / 4) {
+        NSRange cut = [gLog rangeOfString:@"\n" options:0 range:NSMakeRange(gLog.length - kWQLogMaxLength, kWQLogMaxLength)];
+        NSUInteger end = cut.location == NSNotFound ? gLog.length - kWQLogMaxLength : NSMaxRange(cut);
+        gLogDropped += [[gLog substringToIndex:end] componentsSeparatedByString:@"\n"].count - 1;
+        [gLog deleteCharactersInRange:NSMakeRange(0, end)];
+    }
     [gLogLock unlock];
     errno = savedErrno;
 }
@@ -99,8 +119,9 @@ NSString *wq_log_text(void)
 {
     [gLogLock lock];
     NSString *text = [gLog copy] ?: @"";
+    NSUInteger dropped = gLogDropped;
     [gLogLock unlock];
-    return text;
+    return dropped ? [NSString stringWithFormat:@"(%lu earlier lines left out)\n%@", (unsigned long)dropped, text] : text;
 }
 
 static NSString *wq_errno(int err) { return [NSString stringWithFormat:@"%s (errno %d)", strerror(err), err]; }
@@ -168,7 +189,7 @@ static NSString *wq_group_root(NSString *group)
 {
     if (!group) return nil;
     static NSMutableDictionary<NSString *, NSString *> *roots;
-    @synchronized (NSFileManager.class) {
+    @synchronized (wq_group_roots_lock()) {
         if (roots[group]) return roots[group];
     }
     NSString *path = [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:group].path;
@@ -206,7 +227,7 @@ static NSString *wq_group_root(NSString *group)
         }
     }
     if (!root) return nil;
-    @synchronized (NSFileManager.class) {
+    @synchronized (wq_group_roots_lock()) {
         if (!roots) roots = [NSMutableDictionary new];
         roots[group] = root;
     }
@@ -386,7 +407,7 @@ static void wq_log_recovery_failure(NSString *libraryPath, int error, NSString *
     static NSString *last;
     static NSUInteger repeats;
     NSString *line = [NSString stringWithFormat:@"%@ (%@; %@)", libraryPath, wq_errno(error), state];
-    @synchronized (NSFileManager.class) {
+    @synchronized (wq_recovery_log_lock()) {
         if (last && [line isEqualToString:last]) {
             repeats++;
             if (repeats % 25 == 0) wq_log(@"token cache recovery still failing (%lu more times)", (unsigned long)repeats);
@@ -446,7 +467,9 @@ static int64_t wq_query(NSString *target, BOOL altFlags)
             int error = errno;
             wq_log_recovery_failure(libraryPath, error, wq_cache_state(library));
             if (handle >= 0) wq_release_handle(handle);
-            handle = -8;
+            // -5 stays: the cache couldn't even start a query, and that is
+            // the state wq_grant repairs. -8 would hide it from the repair.
+            if (handle != -5) handle = -8;
         }
         close(lock);
         close(library);
@@ -518,7 +541,20 @@ static BOOL wq_grant_opens(NSString *path)
     return errno != EPERM;
 }
 
+static BOOL wq_grant_unchecked(NSString *path);
+
+// Callers ask for a grant after a denied call and then still branch on that
+// call's errno (ENOENT = "nothing there"). The grant's own probes must not
+// replace it: a refused folder would otherwise read as a missing one.
 BOOL wq_grant(NSString *path)
+{
+    int saved = errno;
+    BOOL granted = wq_grant_unchecked(path);
+    errno = saved;
+    return granted;
+}
+
+static BOOL wq_grant_unchecked(NSString *path)
 {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -655,6 +691,17 @@ BOOL wq_is_backup_storage_path(NSString *path)
     for (NSString *root in roots) {
         if ([original isEqualToString:root] || [original hasPrefix:[root stringByAppendingString:@"/"]]) return YES;
     }
+    return NO;
+}
+
+// A folder that holds backup storage (WQ Files' own Documents, its
+// container): renaming or moving it would take Backups and Recently Deleted
+// out of the app's reach and out of their protection.
+static BOOL wq_holds_backup_storage(NSString *path)
+{
+    NSString *prefix = [WQCanonicalVarPath(path) stringByAppendingString:@"/"];
+    for (NSString *root in @[WQCanonicalVarPath(wq_backup_root()) ?: @"", WQCanonicalVarPath(wq_app_backup_root()) ?: @""])
+        if (root.length && [root hasPrefix:prefix]) return YES;
     return NO;
 }
 
@@ -822,6 +869,95 @@ static BOOL wq_changed(NSString **errorText)
     return NO;
 }
 
+#pragma mark - Files in use, SQLite database sets
+
+// EWOULDBLOCK from a non-blocking flock: another process holds a lock on the
+// file. On Apple systems flock and fcntl locks conflict, so this is also what
+// an app's open SQLite connection looks like (it showed as "errno 35").
+static NSString *wq_in_use_text(void)
+{
+    return WQLocalized(@"Another app is using this file and has locked it. Quit that app and try again.");
+}
+
+static NSString *wq_lock_error(int err)
+{
+    return err == EWOULDBLOCK ? wq_in_use_text() : wq_errno(err);
+}
+
+static NSArray<NSString *> *wq_sqlite_companion_suffixes(void)
+{
+    return @[@"-wal", @"-shm", @"-journal"];
+}
+
+NSString *wq_sqlite_family_base(NSString *name)
+{
+    for (NSString *suffix in wq_sqlite_companion_suffixes()) {
+        if (name.length > suffix.length && [name hasSuffix:suffix]) return [name substringToIndex:name.length - suffix.length];
+    }
+    return name;
+}
+
+BOOL wq_sqlite_is_companion(NSString *name)
+{
+    return ![wq_sqlite_family_base(name) isEqualToString:name];
+}
+
+NSArray<NSNumber *> *wq_sqlite_family_order(NSArray<NSString *> *paths)
+{
+    NSMutableArray<NSNumber *> *order = [NSMutableArray arrayWithCapacity:paths.count];
+    for (int companions = 0; companions < 2; companions++) {
+        for (NSUInteger i = 0; i < paths.count; i++) {
+            if (wq_sqlite_is_companion(paths[i].lastPathComponent) == (companions == 1)) [order addObject:@(i)];
+        }
+    }
+    return order;
+}
+
+// Whether another process holds a lock on the regular file at `path`. A file
+// that can't be opened (missing, refused) is not "in use": the operation
+// itself reports why it fails. Only this probe's own lock is ever taken, and
+// it is released at once.
+static BOOL wq_locked_by_other(NSString *path)
+{
+    const char *p = path.fileSystemRepresentation;
+    int fd = WQOpenRegularAt(AT_FDCWD, p, O_RDONLY, 0);
+    if (fd < 0 && wq_is_denied(errno) && wq_grant(path.stringByDeletingLastPathComponent)) fd = WQOpenRegularAt(AT_FDCWD, p, O_RDONLY, 0);
+    if (fd < 0 && wq_is_denied(errno) && wq_grant(path)) fd = WQOpenRegularAt(AT_FDCWD, p, O_RDONLY, 0);
+    if (fd < 0) return NO;
+    BOOL locked = flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+    close(fd);
+    return locked;
+}
+
+NSString *wq_sqlite_family_locked_member(NSString *path)
+{
+    NSString *dir = path.stringByDeletingLastPathComponent;
+    NSString *base = wq_sqlite_family_base(path.lastPathComponent);
+    NSMutableArray<NSString *> *names = [NSMutableArray arrayWithObject:base];
+    for (NSString *suffix in wq_sqlite_companion_suffixes()) [names addObject:[base stringByAppendingString:suffix]];
+    for (NSString *name in names) {
+        if (wq_locked_by_other([dir stringByAppendingPathComponent:name])) return name;
+    }
+    return nil;
+}
+
+NSString *wq_sqlite_family_refusal_text(NSString *name, NSString *lockedName)
+{
+    if (!lockedName) return nil;
+    if ([lockedName isEqualToString:name]) return wq_in_use_text();
+    return WQLocalizedFormat(@"Not changed: %@ belongs to the same SQLite database and another app is using it. Its files are only changed together. Quit that app and try again.", lockedName);
+}
+
+NSString *wq_sqlite_family_refusal(NSString *path)
+{
+    return wq_sqlite_family_refusal_text(path.lastPathComponent, wq_sqlite_family_locked_member(path));
+}
+
+NSString *wq_sqlite_family_skipped_text(NSString *failedName)
+{
+    return WQLocalizedFormat(@"Not changed: %@ of the same SQLite database failed, and its files are only changed together.", failedName);
+}
+
 typedef struct {
     int fd;
     int parent;
@@ -868,12 +1004,21 @@ static BOOL wq_mutation_open(NSString *path, NSDictionary *expected, WQMutation 
             mutation->fd = WQOpenRegularAt(mutation->parent, path.lastPathComponent.fileSystemRepresentation, flags, 0);
     }
     if (mutation->fd < 0) { if (errorText) *errorText = wq_errno(errno); wq_mutation_close(mutation); return NO; }
+    // Before taking our own lock (the probe would see it). A live database's
+    // -wal is not locked by SQLite, only the main file and -shm are: changing
+    // one file of a set another app has open loses its committed rows.
+    NSString *refusal = wq_sqlite_family_refusal(path);
+    if (refusal) {
+        wq_log(@"%@: in use by another process (SQLite set)", path);
+        if (errorText) *errorText = refusal;
+        wq_mutation_close(mutation); return NO;
+    }
     if (flock(mutation->fd, LOCK_EX | LOCK_NB) != 0) {
         int err = errno;
         // Some providers do not implement locks. Keep descriptor/version checks;
         // this is advisory serialization, not atomicity against other writers.
         if (err != ENOTSUP && err != EOPNOTSUPP && err != ENOSYS) {
-            if (errorText) *errorText = wq_errno(err);
+            if (errorText) *errorText = wq_lock_error(err);
             wq_mutation_close(mutation); return NO;
         }
         wq_log(@"advisory locking unsupported: %@", path);
@@ -1226,6 +1371,10 @@ BOOL wq_create_file_from(NSString *path, NSString *source, NSString **errorText)
         if (errorText) *errorText = WQLocalized(@"Invalid file path");
         return NO;
     }
+    // A new -wal or -journal next to a database another app has open would be
+    // read as part of it.
+    NSString *refusal = wq_sqlite_is_companion(path.lastPathComponent) ? wq_sqlite_family_refusal(path) : nil;
+    if (refusal) { if (errorText) *errorText = refusal; return NO; }
     int in = wq_open(source, O_RDONLY, 0);
     if (in < 0) { if (errorText) *errorText = wq_errno(errno); return NO; }
     NSString *parentPath = path.stringByDeletingLastPathComponent;
@@ -1246,8 +1395,9 @@ BOOL wq_create_file_from(NSString *path, NSString *source, NSString **errorText)
     }
     struct stat srcBefore = {0};
     if (fstat(in, &srcBefore) != 0) {
-        close(fd); close(in); close(parent);
-        unlinkat(parent, name, 0);
+        close(fd); close(in);
+        unlinkat(parent, name, 0);   // before the close: the number may be reused
+        close(parent);
         if (errorText) *errorText = WQLocalized(@"Cannot inspect the copy source");
         return NO;
     }
@@ -1630,11 +1780,17 @@ static BOOL wq_delete_regular_at(int dir, NSString *path, const struct stat *st,
         if (errorText) *errorText = wq_errno(err);
         return NO;
     }
+    NSString *refusal = wq_sqlite_family_refusal(path);
+    if (refusal) {
+        wq_mutation_close(&mutation);
+        if (errorText) *errorText = refusal;
+        return NO;
+    }
     if (flock(mutation.fd, LOCK_EX | LOCK_NB) != 0) {
         int err = errno;
         if (err != ENOTSUP && err != EOPNOTSUPP && err != ENOSYS) {
             wq_mutation_close(&mutation);
-            if (errorText) *errorText = wq_errno(err);
+            if (errorText) *errorText = wq_lock_error(err);
             return NO;
         }
     }
@@ -1916,7 +2072,7 @@ WQTreeCount wq_tree_count(NSString *path, NSUInteger limit)
         return count;
     }
     NSMutableArray<NSString *> *pending = [NSMutableArray arrayWithObject:path];
-    while (pending.count) {
+    while (pending.count) @autoreleasepool {
         if (count.regular + count.other >= limit) { count.state = WQTreeCountLimited; break; }
         NSString *dir = pending.lastObject;
         [pending removeLastObject];
@@ -2041,6 +2197,16 @@ BOOL wq_rename_expecting(NSString *path, NSString *newName, NSDictionary<NSStrin
         if (errorText) *errorText = WQLocalized(@"Backup storage cannot be renamed through the file browser.");
         return NO;
     }
+    if (wq_is_protected_folder(path) || wq_holds_backup_storage(path)) {
+        if (errorText) *errorText = WQLocalized(@"This folder can't be moved or renamed: it holds an app's or the system's data.");
+        return NO;
+    }
+    // As for a new file: a -wal or -journal appearing next to a database
+    // another app has open would be read as part of it.
+    if (wq_sqlite_is_companion(newName) && ![newName isEqualToString:path.lastPathComponent]) {
+        NSString *refusal = wq_sqlite_family_refusal([path.stringByDeletingLastPathComponent stringByAppendingPathComponent:newName]);
+        if (refusal) { if (errorText) *errorText = refusal; return NO; }
+    }
     NSString *parentPath = path.stringByDeletingLastPathComponent;
     int parent = wq_open_directory_flags(parentPath, O_SEARCH);
     if (parent < 0) { if (errorText) *errorText = wq_errno(errno); return NO; }
@@ -2081,6 +2247,14 @@ BOOL wq_move_expecting(NSString *path, NSString *destDir, NSDictionary<NSString 
     if (wq_is_backup_storage_path(source) || wq_is_backup_storage_path([target stringByAppendingPathComponent:name])) {
         if (errorText) *errorText = WQLocalized(@"Backup storage cannot be changed through the file browser.");
         return NO;
+    }
+    if (wq_is_protected_folder(source) || wq_holds_backup_storage(source)) {
+        if (errorText) *errorText = WQLocalized(@"This folder can't be moved or renamed: it holds an app's or the system's data.");
+        return NO;
+    }
+    if (wq_sqlite_is_companion(name)) {
+        NSString *refusal = wq_sqlite_family_refusal([target stringByAppendingPathComponent:name]);
+        if (refusal) { if (errorText) *errorText = refusal; return NO; }
     }
     int from = wq_open_directory_flags(sourceParent, O_SEARCH);
     if (from < 0) { if (errorText) *errorText = wq_errno(errno); return NO; }
@@ -2580,7 +2754,7 @@ static BOOL wq_label_identity_matches(NSMutableDictionary<NSString *, NSArray<NS
 
 static void wq_label_caches_invalidate(void)
 {
-    @synchronized (NSNull.null) { gLSAPILabels = nil; gLSAPIIdentities = nil; }
+    @synchronized (wq_api_labels_lock()) { gLSAPILabels = nil; gLSAPIIdentities = nil; }
     atomic_fetch_add(&gWQLabelGeneration, 1);
 }
 
@@ -2630,7 +2804,7 @@ static NSDictionary<NSString *, NSArray<NSString *> *> *wq_lsapi_list_containers
         NSArray<NSNumber *> *identity = nil;
         if (wq_label_identity(path, &identity) == WQLabelIdentityKnown) identities[path] = identity;
     }
-    @synchronized (NSNull.null) { gLSAPILabels = [labels copy]; gLSAPIIdentities = identities; }
+    @synchronized (wq_api_labels_lock()) { gLSAPILabels = [labels copy]; gLSAPIIdentities = identities; }
     return result;
 }
 
@@ -2748,7 +2922,7 @@ void wq_set_full_scan_ui(BOOL (*confirm)(NSString *what, int64_t ids, double sec
 
 void wq_full_scan_stop(void)
 {
-    @synchronized (NSNull.null) { [gFullScanStop cancel]; }
+    @synchronized (wq_full_scan_stop_lock()) { [gFullScanStop cancel]; }
 }
 
 BOOL wq_full_scan_was_declined(void)
@@ -2809,13 +2983,13 @@ static WQScanCancellation *wq_full_scan_begin(NSString *what, int64_t ids, doubl
     }
     atomic_store(&gFullScanDeclined, NO);
     WQScanCancellation *stop = [WQScanCancellation new];
-    @synchronized (NSNull.null) { gFullScanStop = stop; }
+    @synchronized (wq_full_scan_stop_lock()) { gFullScanStop = stop; }
     return stop;
 }
 
 static void wq_full_scan_end(WQScanCancellation *stop)
 {
-    @synchronized (NSNull.null) { if (gFullScanStop == stop) gFullScanStop = nil; }
+    @synchronized (wq_full_scan_stop_lock()) { if (gFullScanStop == stop) gFullScanStop = nil; }
     // The window's completion is queued before the next scan can ask.
     if (gFullScanProgress) gFullScanProgress(0, 0, YES);
     if (stop.isCancelled) wq_log(@"scan: full scan stopped");
@@ -3366,7 +3540,7 @@ WQMeasureResult wq_measure_tree(NSString *dir, WQScanCancellation *cancellation,
     if (!enumerator) return WQMeasureResultLimited;
 
     unsigned long long total = 0;
-    for (NSURL *item in enumerator) {
+    for (NSURL *item in enumerator) @autoreleasepool {
         if (cancellation.isCancelled) return WQMeasureResultCancelled;
         NSNumber *isLink = nil, *isRegular = nil, *size = nil;
         NSError *error = nil;
@@ -3422,7 +3596,10 @@ WQMeasureResult wq_measure_tree_resumable(NSString *dir, NSString *scope, NSStri
         [saved[@"bytes"] longLongValue] >= 0 && [saved[@"limited"] isKindOfClass:NSNumber.class];
     NSString *prefix = [dir stringByAppendingString:@"/"];
     for (id path in valid ? pendingSaved : @[]) {
-        if (![path isKindOfClass:NSString.class] || ![path isEqual:[path stringByStandardizingPath]] ||
+        // Not stringByStandardizingPath: it strips "/private", so every
+        // container path (/private/var/…) compared unequal and the saved
+        // progress was thrown away.
+        if (![path isKindOfClass:NSString.class] || !WQAbsolutePathGrammar(path) ||
             (![path isEqual:dir] && ![path hasPrefix:prefix])) valid = NO;
     }
     NSMutableArray *pending = valid ? [pendingSaved mutableCopy] : [NSMutableArray arrayWithObject:dir];
@@ -3450,7 +3627,7 @@ WQMeasureResult wq_measure_tree_resumable(NSString *dir, NSString *scope, NSStri
         // descriptor or a sandbox token across a saved checkpoint.
         performIO(^{
             CFAbsoluteTime sliceStart = CFAbsoluteTimeGetCurrent();
-            do {
+            do @autoreleasepool {
                 if (cancellation.isCancelled) return;
                 NSString *path = pending.lastObject;
                 [pending removeLastObject];
@@ -3548,6 +3725,7 @@ static BOOL wq_purge_fd(int fd, NSString *path, unsigned long long *freed, WQSca
         struct dirent *entry = readdir(dir);
         if (!entry) { if (errno) ok = NO; break; }
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        @autoreleasepool {
         NSString *name = [NSFileManager.defaultManager stringWithFileSystemRepresentation:entry->d_name length:strlen(entry->d_name)];
         if (!name) { ok = NO; break; }
         WQ_TREE_HOOK(@"purgeChild", path);
@@ -3555,6 +3733,7 @@ static BOOL wq_purge_fd(int fd, NSString *path, unsigned long long *freed, WQSca
         // in the final race window. Symlink children are unlinked, never followed.
         if (!wq_purge_root_matches(path, fd)) { ok = NO; break; }
         if (!wq_remove_entry(fd, name, [path stringByAppendingPathComponent:name], freed, cancellation)) ok = NO;
+        }
     }
     if (closedir(dir) != 0) ok = NO;
     return ok;
@@ -3945,7 +4124,7 @@ NSString *wq_container_label(NSString *dir)
     NSArray<NSNumber *> *identity = nil;
     WQLabelIdentity state = wq_label_identity(dir, &identity);
     NSString *fromAPI = nil;
-    @synchronized (NSNull.null) {
+    @synchronized (wq_api_labels_lock()) {
         NSString *key = wq_norm(dir);
         fromAPI = gLSAPILabels[key];
         if (fromAPI.length && gLSAPIIdentities && !wq_label_identity_matches(gLSAPIIdentities, key, state, identity)) {
@@ -3983,7 +4162,7 @@ NSString *wq_container_label(NSString *dir)
         if (fromGroups.length && ![fromGroups isEqualToString:fromPlist]) {
             static NSMutableSet<NSString *> *reported;
             BOOL first = NO;
-            @synchronized (NSNull.null) {
+            @synchronized (wq_label_report_lock()) {
                 if (!reported) reported = [NSMutableSet new];
                 first = ![reported containsObject:dir];
                 [reported addObject:dir];
