@@ -1,0 +1,159 @@
+# Tạo Metadata.appintents cho NVD Files 2.1 trên macOS rồi ký lại IPA.
+#
+# Vấn đề: bản build trên Linux có code Shortcuts (10 action) trong binary
+# nhưng thiếu thư mục Metadata.appintents nên các action không hiện trong
+# app Shortcuts. Công cụ appintentsmetadataprocessor chỉ có trên Xcode/macOS.
+# Workflow này chạy processor trên runner macOS, nhúng metadata vào bản copy
+# của IPA 2.1, đổi build 12 -> 13, ký lại ad-hoc bằng zsign, đăng artifact.
+#
+# Chạy tay: Actions -> Shortcuts metadata (macOS) -> Run workflow.
+# Không tự chạy khi push (chỉ workflow_dispatch).
+
+name: Shortcuts metadata (macOS)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  appintents:
+    runs-on: macos-26
+    steps:
+      - name: Checkout source 2.1
+        uses: actions/checkout@v4
+
+      - name: Show Xcode and SDK
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          echo "SDK: $(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "swiftc: $(xcrun --sdk iphoneos --find swiftc)"
+          xcrun --sdk iphoneos --find appintentsmetadataprocessor
+
+      - name: Download IPA 2.1 from Release
+        run: |
+          set -euo pipefail
+          curl -sL -o NVD-Files-v21.ipa https://github.com/nvd29u1/NVD-Files/releases/download/v2.1/NVD-Files-v21-VN-pig-adhoc.ipa
+          ls -l NVD-Files-v21.ipa
+          test "$(stat -f%z NVD-Files-v21.ipa)" = "2149305"
+          echo "ba7d88405bbc6ce5351b6f2ecbb3a68499ae02d7c3b5318414e2bbcef1d25b5a  NVD-Files-v21.ipa" | shasum -a 256 -c -
+
+      - name: Unzip IPA
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          ditto -x -k NVD-Files-v21.ipa work
+          ls work/Payload/
+          test -d work/Payload/NVDFiles.app
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" work/Payload/NVDFiles.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" work/Payload/NVDFiles.app/Info.plist
+
+      - name: Run appintentsmetadataprocessor
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          SWIFT_TOOLCHAIN=$(dirname "$(dirname "$(dirname "$(xcrun --sdk iphoneos --find swiftc)")")")
+          XCODE_BUILD=$(xcodebuild -version 2>/dev/null | awk '/Build version/ { print $3 }')
+          echo "SDK=$SDK"
+          echo "TOOLCHAIN=$SWIFT_TOOLCHAIN"
+          echo "XCODE_BUILD=$XCODE_BUILD"
+          printf '%s\n' "$GITHUB_WORKSPACE/WQShortcuts.swift" > /tmp/appintents-sources.txt
+          printf '%s\n' "$GITHUB_WORKSPACE/appintents-input/WQShortcutsIntents.swiftconstvalues" > /tmp/appintents-constvalues.txt
+          run_processor() {
+            xcrun appintentsmetadataprocessor --output "$GITHUB_WORKSPACE/work/Payload/NVDFiles.app" \
+              --toolchain-dir "$SWIFT_TOOLCHAIN" --module-name WQFiles \
+              --sdk-root "$SDK" --xcode-version "${XCODE_BUILD:-unknown}" --platform-family iOS \
+              --deployment-target 26.0 --target-triple arm64-apple-ios26.0 \
+              --source-file-list /tmp/appintents-sources.txt \
+              --swift-const-vals-list /tmp/appintents-constvalues.txt \
+              --force 2>&1 | tee "$GITHUB_WORKSPACE/work/appintents.log"
+          }
+          if ! run_processor; then
+            echo "processor failed with Linux const-values - recompiling WQShortcuts.swift on macOS"
+            xcrun --sdk iphoneos swiftc -target arm64-apple-ios26.0 -sdk "$SDK" -module-name WQFiles \
+              -parse-as-library -O -swift-version 5 -module-cache-path /tmp/ModuleCache \
+              -import-objc-header WQShortcuts.h \
+              -emit-const-values-path /tmp/WQShortcutsIntents-macos.swiftconstvalues \
+              -Xfrontend -const-gather-protocols-file \
+              -Xfrontend "$GITHUB_WORKSPACE/appintents-input/appintents-protocols.json" \
+              -c WQShortcuts.swift -o /tmp/WQShortcutsIntents.o
+            printf '%s\n' /tmp/WQShortcutsIntents-macos.swiftconstvalues > /tmp/appintents-constvalues.txt
+            run_processor
+          fi
+          test -f "$GITHUB_WORKSPACE/work/Payload/NVDFiles.app/Metadata.appintents/extract.actionsdata"
+          echo "extract.actionsdata exists"
+
+      - name: Check 10 actions in metadata
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, re
+          p = "work/Payload/NVDFiles.app/Metadata.appintents/extract.actionsdata"
+          raw = open(p, encoding="utf-8", errors="replace").read()
+          intents = sorted(set(re.findall(r"WQ\w*Intent", raw)))
+          print("intent identifiers found:", len(intents))
+          for n in intents:
+              print(" -", n)
+          assert len(intents) >= 10, f"expected >= 10 intents, got {len(intents)}"
+          try:
+              d = json.loads(raw)
+              print("top-level keys:", list(d.keys()) if isinstance(d, dict) else type(d).__name__)
+          except Exception as e:
+              print("actionsdata is not plain JSON:", e)
+          PY
+          cp -r work/Payload/NVDFiles.app/Metadata.appintents ./Metadata.appintents
+          ls -lR Metadata.appintents
+
+      - name: Bump build 12 -> 13
+        run: |
+          set -euo pipefail
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 13" work/Payload/NVDFiles.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" work/Payload/NVDFiles.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" work/Payload/NVDFiles.app/Info.plist
+
+      - name: Build zsign from source
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/zhlynn/zsign.git zsign-src
+          export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          pkg-config --modversion openssl || brew install openssl@3
+          export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          make -C zsign-src/build/macos
+          ls -l zsign-src/bin/zsign
+          ./zsign-src/bin/zsign 2>&1 | head -3 || true
+
+      - name: Re-sign IPA (ad-hoc)
+        run: |
+          set -euo pipefail
+          rm -rf work/Payload/NVDFiles.app/_CodeSignature
+          cd work
+          ditto -c -k --sequesterRsrc --keepParent Payload ../NVD-Files-v21-unsigned-b13.ipa
+          cd ..
+          ./zsign-src/bin/zsign -a -z 9 -e entitlements.plist -o NVD-Files-v21-VN-pig-adhoc.ipa NVD-Files-v21-unsigned-b13.ipa
+          ls -l NVD-Files-v21-VN-pig-adhoc.ipa
+          shasum -a 256 NVD-Files-v21-VN-pig-adhoc.ipa
+
+      - name: Verify re-signed IPA
+        run: |
+          set -euo pipefail
+          mkdir -p verify && ditto -x -k NVD-Files-v21-VN-pig-adhoc.ipa verify
+          test -d verify/Payload/NVDFiles.app/Metadata.appintents
+          test -f verify/Payload/NVDFiles.app/Metadata.appintents/extract.actionsdata
+          test -d verify/Payload/NVDFiles.app/_CodeSignature
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" verify/Payload/NVDFiles.app/Info.plist
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" verify/Payload/NVDFiles.app/Info.plist)" = "13"
+          codesign -dvvv verify/Payload/NVDFiles.app 2>&1 | tail -5
+          codesign -d --entitlements :- verify/Payload/NVDFiles.app 2>/dev/null | grep -A2 application-groups
+          unzip -l NVD-Files-v21-VN-pig-adhoc.ipa | grep -c "Metadata.appintents"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nvd-files-v21-b13
+          path: |
+            NVD-Files-v21-VN-pig-adhoc.ipa
+            Metadata.appintents
+            work/appintents.log
+          if-no-files-found: error
