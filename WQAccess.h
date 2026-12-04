@@ -179,6 +179,13 @@ BOOL wq_delete_backup(NSString *path, NSString *_Nullable *_Nullable errorText);
 BOOL wq_rename(NSString *path, NSString *newName, NSString *_Nullable *_Nullable errorText);
 BOOL wq_rename_expecting(NSString *path, NSString *newName, NSDictionary<NSString *, NSNumber *> *_Nullable identity,
                          NSString *_Nullable *_Nullable errorText);
+// Sets the rwx bits (mode & 0777) of a file or folder; setuid, setgid and
+// sticky stay. Links and special files are refused, as are backup storage,
+// container roots and the folders above them. Only the item's owner (or root)
+// may do this, so most system files fail with "Operation not permitted".
+// With `identity`, fails when the path no longer names the selected item.
+BOOL wq_chmod_expecting(NSString *path, mode_t mode, NSDictionary<NSString *, NSNumber *> *_Nullable identity,
+                        NSString *_Nullable *_Nullable errorText);
 // Moves a file or folder into destDir (same volume), keeping its name. Never
 // replaces an existing item; refuses moves into itself and into backups.
 BOOL wq_move(NSString *path, NSString *destDir, NSString *_Nullable *_Nullable errorText);
@@ -239,11 +246,17 @@ BOOL wq_purge_contents(NSString *dir, unsigned long long *freed);
 // Cancellable variant for long cache cleans; returns NO when cancelled.
 BOOL wq_purge_contents_cancellable(NSString *dir, unsigned long long *freed,
                                    WQScanCancellation *_Nullable cancellation);
+// Like wq_purge_contents, but leaves a container's own metadata file
+// (.com.apple.mobile_container_manager.metadata.plist) directly inside dir in
+// place: for emptying an App Group folder, whose identity that file holds.
+BOOL wq_purge_contents_keeping_metadata(NSString *dir, unsigned long long *freed);
 
 // Copies every item inside srcDir into dstDir (replacing same-named items).
 // Each child is staged/flushed before installation; old children survive failed
 // copies. This is not an all-children transaction: callers still own tree rollback.
 // Either side may be another app's container. Returns NO if anything failed.
+// A container's own metadata file directly inside srcDir is never copied: iOS
+// owns it and refuses to create a file with that name.
 BOOL wq_copy_contents(NSString *srcDir, NSString *dstDir, NSString *_Nullable *_Nullable errorText);
 // Creates the new folder dstDir as a copy of srcDir's contents, all or
 // nothing: the items are copied into a private sibling first (never replacing

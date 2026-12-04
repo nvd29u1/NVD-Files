@@ -1,4 +1,4 @@
-/* English identity fallback for NVD Files 2.1. */
+/* English identity fallback for NVD Files 2.1 build 14. */
 "Restore to Original Location" = "Restore to Original Location";
 "Restore Backup (%@)" = "Restore Backup (%@)";
 "Restore a Backup… (%lu)" = "Restore a Backup… (%lu)";
@@ -1148,3 +1148,33 @@
 "This folder can't be moved or renamed: it holds an app's or the system's data." = "This folder can't be moved or renamed: it holds an app's or the system's data.";
 "NVD Files was busy for too long, so the action was not run. Try again." = "NVD Files was busy for too long, so the action was not run. Try again.";
 "NVD Files' own data can't be cleaned or backed up with this action." = "NVD Files' own data can't be cleaned or backed up with this action.";
+"Group" = "Group";
+"Everyone" = "Everyone";
+"Read" = "Read";
+"Write" = "Write";
+"Execute" = "Execute";
+"Change Anyway" = "Change Anyway";
+"Enter three octal digits, like 644 or 755." = "Enter three octal digits, like 644 or 755.";
+"Execute lets a folder be opened. Only an item's owner can change its permissions." = "Execute lets a folder be opened. Only an item's owner can change its permissions.";
+"Without read and write for the owner (and execute, for a folder), the app this belongs to and NVD Files may no longer be able to use it. Change anyway?" = "Without read and write for the owner (and execute, for a folder), the app this belongs to and NVD Files may no longer be able to use it. Change anyway?";
+"This folder's permissions can't be changed: it holds an app's or the system's data." = "This folder's permissions can't be changed: it holds an app's or the system's data.";
+"Only the permissions of files and folders can be changed." = "Only the permissions of files and folders can be changed.";
+"The item changed while its permissions were being changed." = "The item changed while its permissions were being changed.";
+"This backup was made before NVD Files 0.9.31, so it can't show which files changed. Newer backups list them here." = "This backup was made before NVD Files 0.9.31, so it can't show which files changed. Newer backups list them here.";
+"Looking at App Groups…" = "Looking at App Groups…";
+"No App Groups" = "No App Groups";
+"NVD Files found no App Group folder for %@ that it can open." = "NVD Files found no App Group folder for %@ that it can open.";
+"App Groups of %@" = "App Groups of %@";
+"iOS doesn't say which app a group belongs to: these are the groups whose names match this app. Other apps from the same developer can share them." = "iOS doesn't say which app a group belongs to: these are the groups whose names match this app. Other apps from the same developer can share them.";
+"Back Up All (%lu)" = "Back Up All (%lu)";
+"Probably used by: %@" = "Probably used by: %@";
+"Backing up App Groups…" = "Backing up App Groups…";
+"App Group not found" = "App Group not found";
+"NVD Files can't find the App Group %@ on this device. A group backup can only be restored into the group: install an app that uses it, open it once, then try again." = "NVD Files can't find the App Group %@ on this device. A group backup can only be restored into the group: install an app that uses it, open it once, then try again.";
+"App Groups… (%lu)" = "App Groups… (%lu)";
+"Replaces everything in the App Group %@ with the backup from %@. The current contents are backed up first, and put back if anything fails. Every app that uses this group sees the change: close them first." = "Replaces everything in the App Group %@ with the backup from %@. The current contents are backed up first, and put back if anything fails. Every app that uses this group sees the change: close them first.";
+"After a successful restore that backup is deleted (Keep Data Before Restore is off)." = "After a successful restore that backup is deleted (Keep Data Before Restore is off).";
+"The App Group %@ holds the backup's files again. The data from before was not kept (Keep Data Before Restore is off)." = "The App Group %@ holds the backup's files again. The data from before was not kept (Keep Data Before Restore is off).";
+"The App Group %@ holds the backup's files again. The data from before is kept as backup %@.%@" = "The App Group %@ holds the backup's files again. The data from before is kept as backup %@.%@";
+"The copy doesn't match the original (%@); the Log lists every difference" = "The copy doesn't match the original (%@); the Log lists every difference";
+"Release Notes" = "Release Notes";

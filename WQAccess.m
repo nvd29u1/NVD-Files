@@ -2227,6 +2227,73 @@ BOOL wq_rename(NSString *path, NSString *newName, NSString **errorText)
     return wq_rename_expecting(path, newName, nil, errorText);
 }
 
+BOOL wq_chmod_expecting(NSString *path, mode_t mode, NSDictionary<NSString *, NSNumber *> *identity, NSString **errorText)
+{
+    NSString *name = path.lastPathComponent;
+    if (!WQAbsolutePathGrammar(WQCanonicalVarPath(path)) || !name.length || [name isEqualToString:@"/"] || (mode & ~(mode_t)0777)) {
+        if (errorText) *errorText = WQLocalized(@"Invalid path");
+        return NO;
+    }
+    if (wq_is_backup_storage_path(path)) {
+        if (errorText) *errorText = WQLocalized(@"Backup storage cannot be changed through the file browser.");
+        return NO;
+    }
+    // Locking a container root (or a folder above one) would lock its app out.
+    if (wq_is_protected_folder(path) || wq_holds_backup_storage(path)) {
+        if (errorText) *errorText = WQLocalized(@"This folder's permissions can't be changed: it holds an app's or the system's data.");
+        return NO;
+    }
+    NSString *parentPath = path.stringByDeletingLastPathComponent;
+    int parent = wq_open_directory_flags(parentPath, O_SEARCH);
+    if (parent < 0) { if (errorText) *errorText = wq_errno(errno); return NO; }
+    const char *leaf = name.fileSystemRepresentation;
+    struct stat before, after;
+    int rc = fstatat(parent, leaf, &before, AT_SYMLINK_NOFOLLOW);
+    if (rc != 0 && wq_is_denied(errno)) {
+        wq_grant(parentPath);
+        rc = fstatat(parent, leaf, &before, AT_SYMLINK_NOFOLLOW);
+    }
+    if (rc != 0) {
+        int err = errno;
+        close(parent);
+        if (errorText) *errorText = wq_errno(err);
+        return NO;
+    }
+    if (!wq_identity_matches(identity, &before)) {
+        close(parent);
+        wq_log(@"chmod: %@: changed since it was selected", path);
+        return wq_selection_changed(errorText);
+    }
+    // Links have no permissions of their own on iOS; special files are left alone.
+    if (!S_ISREG(before.st_mode) && !S_ISDIR(before.st_mode)) {
+        close(parent);
+        if (errorText) *errorText = WQLocalized(@"Only the permissions of files and folders can be changed.");
+        return NO;
+    }
+    // setuid, setgid and sticky stay as they are.
+    mode_t wanted = (before.st_mode & 07000) | mode;
+    rc = fchmodat(parent, leaf, wanted, AT_SYMLINK_NOFOLLOW);
+    if (rc != 0 && wq_is_denied(errno)) {
+        wq_grant(parentPath);
+        wq_grant(path);
+        rc = fchmodat(parent, leaf, wanted, AT_SYMLINK_NOFOLLOW);
+    }
+    int err = errno;
+    BOOL ok = rc == 0;
+    if (ok && (fstatat(parent, leaf, &after, AT_SYMLINK_NOFOLLOW) != 0 || !WQSameObject(&before, &after) ||
+               (after.st_mode & 07777) != wanted)) {
+        ok = NO;
+        err = EAGAIN;
+    }
+    close(parent);
+    wq_log(@"chmod: %@ %03o -> %03o: %@", path, (unsigned)(before.st_mode & 0777), (unsigned)mode,
+           ok ? @"OK" : wq_errno(err));
+    if (!ok && errorText) *errorText = err == EAGAIN ? WQLocalized(@"The item changed while its permissions were being changed.")
+                                                     : wq_errno(err);
+    errno = err;
+    return ok;
+}
+
 BOOL wq_move_expecting(NSString *path, NSString *destDir, NSDictionary<NSString *, NSNumber *> *identity, NSString **errorText)
 {
     NSString *source = WQCanonicalVarPath(path), *target = WQCanonicalVarPath(destDir);
@@ -3712,7 +3779,19 @@ static BOOL wq_purge_root_matches(NSString *path, int fd)
            fstat(fd, &fdStat) == 0 && WQSameObject(&pathStat, &fdStat);
 }
 
+static NSString *const kWQMetadataPlistName = @".com.apple.mobile_container_manager.metadata.plist";
+
+static BOOL wq_purge_fd_keeping(int fd, NSString *path, unsigned long long *freed, WQScanCancellation *cancellation,
+                                NSString *keep);
+
 static BOOL wq_purge_fd(int fd, NSString *path, unsigned long long *freed, WQScanCancellation *cancellation)
+{
+    return wq_purge_fd_keeping(fd, path, freed, cancellation, nil);
+}
+
+// `keep` (optional): a name directly inside the folder that is left alone.
+static BOOL wq_purge_fd_keeping(int fd, NSString *path, unsigned long long *freed, WQScanCancellation *cancellation,
+                                NSString *keep)
 {
     int listing = dup(fd);
     if (listing < 0) return NO;
@@ -3728,6 +3807,7 @@ static BOOL wq_purge_fd(int fd, NSString *path, unsigned long long *freed, WQSca
         @autoreleasepool {
         NSString *name = [NSFileManager.defaultManager stringWithFileSystemRepresentation:entry->d_name length:strlen(entry->d_name)];
         if (!name) { ok = NO; break; }
+        if (keep && [name isEqualToString:keep]) continue;
         WQ_TREE_HOOK(@"purgeChild", path);
         // Fail closed on changed ancestry; all removal remains fd-relative even
         // in the final race window. Symlink children are unlinked, never followed.
@@ -3817,6 +3897,20 @@ BOOL wq_purge_contents_cancellable(NSString *dir, unsigned long long *freed, WQS
 BOOL wq_purge_contents(NSString *dir, unsigned long long *freed)
 {
     return wq_purge_contents_cancellable(dir, freed, nil);
+}
+
+BOOL wq_purge_contents_keeping_metadata(NSString *dir, unsigned long long *freed)
+{
+    if (!WQAbsolutePathGrammar(WQCanonicalVarPath(dir))) return NO;
+    int fd = wq_open_directory(dir);
+    if (fd < 0) {
+        if (errno == ENOENT) return YES;
+        wq_log(@"purge: %@ -> unsafe ancestry or inaccessible (%@)", dir, wq_errno(errno));
+        return NO;
+    }
+    BOOL ok = wq_purge_fd_keeping(fd, dir, freed, nil, kWQMetadataPlistName);
+    close(fd);
+    return ok;
 }
 
 // Flush a completed staging tree without following any links or opening special
@@ -3911,7 +4005,7 @@ static BOOL wq_copy_contents_mode(NSString *srcDir, NSString *dstDir, BOOL repla
         if (errorText) *errorText = error.localizedDescription ?: WQLocalized(@"Cannot read the source folder");
         close(source); close(destination); return NO;
     }
-    BOOL allOk = YES;
+    BOOL allOk = YES, metadataSkipped = NO;
     NSString *firstFailure = nil;
     for (NSString *name in children) {
         if (cancelled && cancelled()) { allOk = NO; firstFailure = firstFailure ?: @"Cancelled"; break; }
@@ -3921,6 +4015,7 @@ static BOOL wq_copy_contents_mode(NSString *srcDir, NSString *dstDir, BOOL repla
         NSString *src = [srcDir stringByAppendingPathComponent:name];
         NSString *dst = [dstDir stringByAppendingPathComponent:name];
         if (wq_is_special_file(src)) { skipper.skipped++; continue; }
+        if ([name isEqualToString:kWQMetadataPlistName]) { metadataSkipped = YES; continue; }
         NSString *stageName = [@".wq-copy-stage-" stringByAppendingString:NSUUID.UUID.UUIDString];
         NSString *stagePath = [dstDir stringByAppendingPathComponent:stageName];
         if (mkdirat(destination, stageName.fileSystemRepresentation, 0700) != 0) {
@@ -3974,6 +4069,7 @@ static BOOL wq_copy_contents_mode(NSString *srcDir, NSString *dstDir, BOOL repla
     if (errorText && !allOk) *errorText = firstFailure;
     wq_log(@"copy: %@ -> %@ (%lu items) %@%@", srcDir, dstDir, (unsigned long)children.count, allOk ? @"OK" : @"with errors",
            skipper.skipped ? [NSString stringWithFormat:@"; %lu sockets or pipes left out", (unsigned long)skipper.skipped] : @"");
+    if (metadataSkipped) wq_log(@"copy: %@: the container's metadata file is iOS's own and was left out", srcDir);
     return allOk;
 }
 

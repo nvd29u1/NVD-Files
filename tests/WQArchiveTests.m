@@ -196,6 +196,30 @@ int main(void)
         CHECK(!wq_zip_write(@[tree], cancelled, io, ^BOOL { return YES; }, nil, nil, &err));
         CHECK(![fm fileExistsAtPath:cancelled], @"cancelled zip left behind");
 
+        // Issue #72: a container's metadata file is unpacked under the
+        // stand-in name (iOS refuses the real one), content intact; the
+        // rest of the archive extracts as usual.
+        NSString *mcmSrc = tmpdir(@"mcmsrc");
+        NSString *container = [mcmSrc stringByAppendingPathComponent:@"Container"];
+        NSData *metadata = [@"<plist>metadata</plist>" dataUsingEncoding:NSUTF8StringEncoding];
+        put([container stringByAppendingPathComponent:kWQContainerMetadataName], metadata);
+        put([container stringByAppendingPathComponent:@"Documents/a.txt"], [@"doc" dataUsingEncoding:NSUTF8StringEncoding]);
+        put([mcmSrc stringByAppendingPathComponent:kWQContainerMetadataName], metadata);   // at the top too
+        NSString *mcmZip = [tmpdir(@"mcmzip") stringByAppendingPathComponent:@"c.zip"];
+        CHECK(wq_zip_write(@[container, [mcmSrc stringByAppendingPathComponent:kWQContainerMetadataName]], mcmZip, io, nil, nil, nil, &err),
+              @"metadata zip: %@", err);
+        NSString *mcmOut = tmpdir(@"mcmout");
+        files = 0; skipped = 0;
+        CHECK(wq_zip_extract(mcmZip, mcmOut, io, 1ull << 40, nil, nil, &files, &skipped, &err), @"metadata extract: %@", err);
+        CHECK(files == 3 && skipped == 0, @"metadata files %lu skipped %lu", (unsigned long)files, (unsigned long)skipped);
+        CHECK([[NSData dataWithContentsOfFile:[mcmOut stringByAppendingPathComponent:
+               [@"Container" stringByAppendingPathComponent:kWQContainerMetadataStandIn]]] isEqualToData:metadata], @"stand-in content");
+        CHECK([[NSData dataWithContentsOfFile:[mcmOut stringByAppendingPathComponent:kWQContainerMetadataStandIn]] isEqualToData:metadata],
+              @"top-level stand-in");
+        CHECK(![fm fileExistsAtPath:[mcmOut stringByAppendingPathComponent:[@"Container" stringByAppendingPathComponent:kWQContainerMetadataName]]],
+              @"real metadata name written");
+        CHECK([fm fileExistsAtPath:[mcmOut stringByAppendingPathComponent:@"Container/Documents/a.txt"]], @"Documents missing");
+
         // Duplicate top-level names are refused.
         NSString *other = tmpdir(@"other");
         put([other stringByAppendingPathComponent:@"single.txt"], [NSData data]);

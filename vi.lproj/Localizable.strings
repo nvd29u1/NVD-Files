@@ -1,4 +1,4 @@
-/* Vietnamese localization for NVD Files 2.1. */
+/* Vietnamese localization for NVD Files 2.1 build 14. */
 "Restore to Original Location" = "Khôi phục về vị trí gốc";
 "Restore Backup (%@)" = "Khôi phục bản sao lưu (%@)";
 "Restore a Backup… (%lu)" = "Khôi phục bản sao lưu… (%lu)";
@@ -12,6 +12,7 @@
 "Containers" = "Container";
 "Tools" = "Công cụ";
 "App Data" = "Dữ liệu ứng dụng";
+"App Groups" = "Nhóm ứng dụng";
 "System Groups" = "Nhóm hệ thống";
 "Apps" = "Ứng dụng";
 "Cache Cleaner" = "Dọn bộ nhớ đệm";
@@ -671,6 +672,7 @@
 "%lu found." = "Tìm thấy %lu.";
 "%lu of %lu sampled app folders open." = "%lu trên %lu thư mục app mẫu mở được.";
 "%lu of %lu sampled folders identified." = "%lu trên %lu thư mục mẫu đã nhận dạng.";
+"App Group" = "Nhóm ứng dụng";
 "App names" = "Tên ứng dụng";
 "Checking access…" = "Đang kiểm tra quyền truy cập…";
 "Checking the App Group…" = "Đang kiểm tra App Group…";
@@ -983,7 +985,6 @@
 "Select Automatically" = "Chọn tự động";
 "Always Select: it's selected after every scan and by Select All, like caches. Select by Hand: you pick it each time. You can change this later by touching and holding it in the Cache Cleaner.\n\nOnly add what the app can do without: anything it keeps there (drafts, downloads, logins) is gone once cleaned." = "Luôn chọn: được chọn sau mỗi lần quét và khi Chọn tất cả, giống như bộ nhớ đệm. Chọn tay: bạn tự chọn mỗi lần. Bạn có thể đổi sau bằng cách chạm giữ nó trong Dọn bộ nhớ đệm.\n\nChỉ thêm những gì app có thể thiếu: bất cứ thứ gì nó giữ ở đó (bản nháp, file tải về, thông tin đăng nhập) sẽ mất khi dọn.";
 "App Store Icons" = "Biểu tượng từ App Store";
-"App Store Icons: other apps' icons can't be read with the technique. When on, NVD Files asks Apple's App Store for them, which sends the ids of your apps and your region to Apple. Sideloaded apps keep the placeholder." = "Biểu tượng từ App Store: không đọc được biểu tượng của app khác bằng kỹ thuật này. Khi bật, NVD Files hỏi App Store của Apple để lấy chúng, và việc này gửi mã của các app của bạn cùng vùng của bạn tới Apple. App cài ngoài vẫn giữ biểu tượng giữ chỗ.";
 "Another app is using this file and has locked it. Quit that app and try again." = "Một app khác đang dùng tệp này và đã khoá nó. Hãy thoát app đó rồi thử lại.";
 "Not changed: %@ belongs to the same SQLite database and another app is using it. Its files are only changed together. Quit that app and try again." = "Không thay đổi: %@ thuộc cùng cơ sở dữ liệu SQLite và một app khác đang dùng nó. Các tệp của nó chỉ được thay đổi cùng nhau. Hãy thoát app đó rồi thử lại.";
 "Not changed: %@ of the same SQLite database failed, and its files are only changed together." = "Không thay đổi: %@ của cùng cơ sở dữ liệu SQLite đã thất bại, và các tệp của nó chỉ được thay đổi cùng nhau.";
@@ -1004,6 +1005,36 @@
 "This folder can't be moved or renamed: it holds an app's or the system's data." = "Không di chuyển hay đổi tên được thư mục này: nó chứa dữ liệu của app hoặc của hệ thống.";
 "NVD Files was busy for too long, so the action was not run. Try again." = "NVD Files đã bận quá lâu nên tác vụ không được chạy. Hãy thử lại.";
 "NVD Files' own data can't be cleaned or backed up with this action." = "Không dọn dẹp hay sao lưu được dữ liệu của chính NVD Files bằng tác vụ này.";
+"Group" = "Nhóm";
+"Everyone" = "Mọi người";
+"Read" = "Đọc";
+"Write" = "Ghi";
+"Execute" = "Thực thi";
+"Change Anyway" = "Vẫn đổi";
+"Enter three octal digits, like 644 or 755." = "Nhập ba chữ số bát phân, ví dụ 644 hoặc 755.";
+"Execute lets a folder be opened. Only an item's owner can change its permissions." = "Quyền thực thi cho phép mở thư mục. Chỉ chủ sở hữu của mục mới đổi được quyền của nó.";
+"Without read and write for the owner (and execute, for a folder), the app this belongs to and NVD Files may no longer be able to use it. Change anyway?" = "Không có quyền đọc và ghi của chủ sở hữu (và quyền thực thi, đối với thư mục), app sở hữu mục này và NVD Files có thể không dùng được nó nữa. Vẫn đổi?";
+"This folder's permissions can't be changed: it holds an app's or the system's data." = "Không đổi được quyền của thư mục này: nó chứa dữ liệu của app hoặc của hệ thống.";
+"Only the permissions of files and folders can be changed." = "Chỉ đổi được quyền của tệp và thư mục.";
+"The item changed while its permissions were being changed." = "Mục đã thay đổi trong lúc đang đổi quyền của nó.";
+"This backup was made before NVD Files 0.9.31, so it can't show which files changed. Newer backups list them here." = "Bản sao lưu này được tạo từ trước bản có danh sách tệp nên không hiện được tệp nào đã đổi. Bản sao lưu mới hơn sẽ liệt kê chúng tại đây.";
+"Looking at App Groups…" = "Đang xem Nhóm ứng dụng…";
+"No App Groups" = "Không có Nhóm ứng dụng";
+"NVD Files found no App Group folder for %@ that it can open." = "NVD Files không tìm thấy thư mục Nhóm ứng dụng nào của %@ mà nó mở được.";
+"App Groups of %@" = "Nhóm ứng dụng của %@";
+"iOS doesn't say which app a group belongs to: these are the groups whose names match this app. Other apps from the same developer can share them." = "iOS không cho biết nhóm thuộc về app nào: đây là các nhóm có tên khớp với app này. Các app khác cùng nhà phát triển có thể dùng chung chúng.";
+"Back Up All (%lu)" = "Sao lưu tất cả (%lu)";
+"Probably used by: %@" = "Có thể được dùng bởi: %@";
+"Backing up App Groups…" = "Đang sao lưu Nhóm ứng dụng…";
+"App Group not found" = "Không tìm thấy Nhóm ứng dụng";
+"NVD Files can't find the App Group %@ on this device. A group backup can only be restored into the group: install an app that uses it, open it once, then try again." = "NVD Files không tìm thấy Nhóm ứng dụng %@ trên máy này. Chỉ khôi phục được bản sao lưu nhóm vào đúng nhóm đó: hãy cài một app dùng nhóm này, mở app đó một lần rồi thử lại.";
+"App Groups… (%lu)" = "Nhóm ứng dụng… (%lu)";
+"Replaces everything in the App Group %@ with the backup from %@. The current contents are backed up first, and put back if anything fails. Every app that uses this group sees the change: close them first." = "Thay toàn bộ nội dung trong Nhóm ứng dụng %@ bằng bản sao lưu từ %@. Nội dung hiện tại được sao lưu trước, và sẽ trả lại nếu có lỗi. Mọi app dùng nhóm này đều thấy thay đổi: hãy đóng chúng trước.";
+"After a successful restore that backup is deleted (Keep Data Before Restore is off)." = "Sau khi khôi phục thành công, bản sao lưu đó sẽ bị xoá (Giữ dữ liệu trước khi khôi phục đang tắt).";
+"The App Group %@ holds the backup's files again. The data from before was not kept (Keep Data Before Restore is off)." = "Nhóm ứng dụng %@ đã giữ lại các tệp của bản sao lưu. Dữ liệu trước đó không được giữ (Giữ dữ liệu trước khi khôi phục đang tắt).";
+"The App Group %@ holds the backup's files again. The data from before is kept as backup %@.%@" = "Nhóm ứng dụng %@ đã giữ lại các tệp của bản sao lưu. Dữ liệu trước đó được giữ thành bản sao lưu %@.%@";
+"The copy doesn't match the original (%@); the Log lists every difference" = "Bản sao không khớp với bản gốc (%@); Nhật ký liệt kê mọi điểm khác nhau";
+"Release Notes" = "Ghi chú phát hành";
 "Reopen Last Folder: NVD Files starts in the folder you were in." = "Mở lại thư mục cuối: NVD Files mở lại thư mục bạn đang ở.";
 "List Folder" = "Liệt kê thư mục";
 "Get File" = "Lấy tệp";

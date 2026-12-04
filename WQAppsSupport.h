@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
+#import "WQArchive.h"
+#import "WQLocalization.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -30,6 +32,41 @@ static inline BOOL WQAppsSupportBundleIDValid(NSString *bundleID)
     // No dot required: some older App Store apps have one-word bundle ids
     // (Pinterest's is "pinterest"); the characters above keep it a safe folder name.
     return [bundleID rangeOfCharacterFromSet:bad].location == NSNotFound;
+}
+
+// App Group backups sit next to app backups (AppBackups/<group id>/...),
+// told apart by the identifier: iOS group identifiers start with "group.".
+// A group backup has one part, "Group": everything in the group folder except
+// the container's own metadata file.
+static NSString *const kWQGroupBackupPart = @"Group";
+
+static inline BOOL WQAppsSupportIsGroupID(NSString *identifier)
+{
+    return WQAppsSupportBundleIDValid(identifier) && [identifier hasPrefix:@"group."] && identifier.length > 6;
+}
+
+static inline NSArray<NSString *> *WQAppsSupportBackupParts(NSString *identifier)
+{
+    return WQAppsSupportIsGroupID(identifier) ? @[kWQGroupBackupPart] : @[@"Documents", @"Library"];
+}
+
+// How an App Group's identifier relates to an app's bundle identifier:
+// 2 = it names the app (group.<app id>, group.<app id>.shared, or the app id
+// extends it), 1 = same developer (the first two parts match, Apple's own
+// excepted, which share them across all their apps), 0 = unrelated. iOS
+// doesn't say which app owns a group, so this is a best guess from the names.
+static inline NSInteger WQAppsSupportGroupRelation(NSString *groupID, NSString *bundleID)
+{
+    if (!WQAppsSupportIsGroupID(groupID) || !WQAppsSupportBundleIDValid(bundleID)) return 0;
+    NSString *group = [groupID substringFromIndex:6].lowercaseString;
+    NSString *app = bundleID.lowercaseString;
+    if ([group isEqualToString:app] || [group hasPrefix:[app stringByAppendingString:@"."]] ||
+        [app hasPrefix:[group stringByAppendingString:@"."]]) return 2;
+    NSArray<NSString *> *g = [group componentsSeparatedByString:@"."], *a = [app componentsSeparatedByString:@"."];
+    if (g.count < 2 || a.count < 2) return 0;
+    if (![g[0] isEqualToString:a[0]] || ![g[1] isEqualToString:a[1]]) return 0;
+    if ([g[0] isEqualToString:@"com"] && [g[1] isEqualToString:@"apple"]) return 0;
+    return 1;
 }
 
 static inline BOOL WQAppsSupportIsInteger(id value)
@@ -82,7 +119,13 @@ static inline BOOL WQAppsSupportManifestFields(NSDictionary *manifest, NSString 
     if (![parts isKindOfClass:NSArray.class]) {
         return WQAppsSupportManifestFailure(errorOut, @"The backup manifest parts are malformed");
     }
-    NSSet *allowed = [NSSet setWithObjects:@"Documents", @"Library", nil];
+    NSArray<NSString *> *order = WQAppsSupportBackupParts(bundleID);
+    NSSet *allowed = [NSSet setWithArray:order];
+    BOOL group = WQAppsSupportIsGroupID(bundleID);
+    id kind = manifest[@"Kind"];
+    if (group ? ![kind isEqual:@"AppGroup"] : (kind != nil)) {
+        return WQAppsSupportManifestFailure(errorOut, @"The backup manifest belongs to another app");
+    }
     NSMutableSet *seen = [NSMutableSet setWithCapacity:parts.count];
     for (id part in parts) {
         if (![part isKindOfClass:NSString.class] || ![allowed containsObject:part] || [seen containsObject:part]) {
@@ -91,7 +134,7 @@ static inline BOOL WQAppsSupportManifestFields(NSDictionary *manifest, NSString 
         [seen addObject:part];
     }
     NSMutableArray *canonical = [NSMutableArray arrayWithCapacity:seen.count];
-    for (NSString *part in @[@"Documents", @"Library"])
+    for (NSString *part in order)
         if ([seen containsObject:part]) [canonical addObject:part];
     id hashes = manifest[@"PartHashes"];
     if (hashes) {
@@ -140,8 +183,12 @@ static inline NSArray<NSString *> *WQAppsSupportSortedRelativePaths(NSString *pa
 {
     NSMutableArray<NSString *> *relativePaths = [NSMutableArray new];
     @autoreleasepool {
-        for (NSString *relative in [NSFileManager.defaultManager enumeratorAtPath:path])
+        for (NSString *relative in [NSFileManager.defaultManager enumeratorAtPath:path]) {
+            // A container's own metadata file is iOS's: never copied, so never
+            // compared (it can't exist in a backup, so no hash changes).
+            if ([relative isEqualToString:kWQContainerMetadataName]) continue;
             [relativePaths addObject:relative];
+        }
     }
     [relativePaths sortUsingSelector:@selector(compare:)];
     return relativePaths;
@@ -248,10 +295,101 @@ static inline NSString *WQAppsSupportTreeSignature(NSString *path, BOOL includeI
     return WQAppsSupportTreeSignatureOmitting(path, includeIdentity, exists, NULL, errorOut);
 }
 
+// What the shape signature compares, per item: "dir 0755", "file 0644 1234
+// bytes", "link 0755 -> target". Same rules as the signature (special files
+// and the top-level container metadata file left out). nil if unreadable.
+static inline NSDictionary<NSString *, NSString *> *WQAppsSupportTreeShapeItems(NSString *path)
+{
+    struct stat rootStat;
+    if (lstat(path.fileSystemRepresentation, &rootStat) != 0 || !S_ISDIR(rootStat.st_mode)) return nil;
+    NSMutableDictionary<NSString *, NSString *> *items = [NSMutableDictionary new];
+    for (NSString *relative in WQAppsSupportSortedRelativePaths(path)) {
+        @autoreleasepool {
+            NSString *item = [path stringByAppendingPathComponent:relative];
+            struct stat st;
+            if (lstat(item.fileSystemRepresentation, &st) != 0) { items[relative] = @"unreadable"; continue; }
+            if (WQAppsSupportIsUnsupportedSpecial(st.st_mode)) continue;
+            unsigned mode = (unsigned)(st.st_mode & 07777);
+            if (S_ISDIR(st.st_mode)) items[relative] = [NSString stringWithFormat:@"folder %04o", mode];
+            else if (S_ISREG(st.st_mode)) items[relative] = [NSString stringWithFormat:@"file %04o %llu bytes", mode, (unsigned long long)st.st_size];
+            else if (S_ISLNK(st.st_mode)) {
+                char target[PATH_MAX];
+                ssize_t length = readlink(item.fileSystemRepresentation, target, sizeof(target) - 1);
+                NSString *to = length >= 0 ? [[NSString alloc] initWithBytes:target length:(NSUInteger)length encoding:NSUTF8StringEncoding] : nil;
+                items[relative] = [NSString stringWithFormat:@"link %04o -> %@", mode, to ?: @"?"];
+            } else items[relative] = [NSString stringWithFormat:@"type %o %04o", (unsigned)(st.st_mode & S_IFMT), mode];
+        }
+    }
+    return items;
+}
+
+// Every item where `copy` differs from `original`, sorted, as
+// "path: missing in the copy", "path: only in the copy" or
+// "path: <original> -> <copy>". `limit` caps the list; *total gets the count.
+static inline NSArray<NSString *> *WQAppsSupportTreeShapeDifferences(NSString *original, NSString *copy,
+                                                                    NSUInteger limit, NSUInteger *total)
+{
+    if (total) *total = 0;
+    NSDictionary *a = WQAppsSupportTreeShapeItems(original), *b = WQAppsSupportTreeShapeItems(copy);
+    if (!a || !b) {
+        if (total) *total = 1;
+        return @[!a ? @"the original can't be read" : @"the copy can't be read"];
+    }
+    NSMutableSet *names = [NSMutableSet setWithArray:a.allKeys];
+    [names addObjectsFromArray:b.allKeys];
+    NSMutableArray<NSString *> *out = [NSMutableArray new];
+    NSUInteger count = 0;
+    for (NSString *name in [names.allObjects sortedArrayUsingSelector:@selector(compare:)]) {
+        NSString *x = a[name], *y = b[name];
+        if (x && y && [x isEqualToString:y]) continue;
+        count++;
+        if (out.count >= limit) continue;
+        if (!y) [out addObject:[NSString stringWithFormat:@"%@: missing in the copy (%@)", name, x]];
+        else if (!x) [out addObject:[NSString stringWithFormat:@"%@: only in the copy (%@)", name, y]];
+        else [out addObject:[NSString stringWithFormat:@"%@: %@ -> %@", name, x, y]];
+    }
+    if (total) *total = count;
+    return out;
+}
+
+// Feeds the part digest and, while a listing is recorded, the item's own digest.
+static inline void WQAppsSupportHashBoth(CC_SHA256_CTX *ctx, CC_SHA256_CTX *item, const void *bytes, CC_LONG length)
+{
+    CC_SHA256_Update(ctx, bytes, length);
+    if (item) CC_SHA256_Update(item, bytes, length);
+}
+
+static inline void WQAppsSupportHashBothU64(CC_SHA256_CTX *ctx, CC_SHA256_CTX *item, uint64_t value)
+{
+    WQAppsSupportHashU64(ctx, value);
+    if (item) WQAppsSupportHashU64(item, value);
+}
+
+static inline void WQAppsSupportHashBothBlob(CC_SHA256_CTX *ctx, CC_SHA256_CTX *item, const void *bytes, NSUInteger length)
+{
+    WQAppsSupportHashBlob(ctx, bytes, length);
+    if (item) WQAppsSupportHashBlob(item, bytes, length);
+}
+
+// One listing entry: "<kind> <size> <digest prefix>", kind f(ile), d(irectory),
+// l(ink) or o(ther). It only explains a changed part digest; it never decides
+// whether a backup is trusted.
+static inline NSString *WQAppsSupportListingEntry(mode_t mode, off_t size, const unsigned char *digest)
+{
+    char kind = S_ISREG(mode) ? 'f' : S_ISDIR(mode) ? 'd' : S_ISLNK(mode) ? 'l' : 'o';
+    NSMutableString *entry = [NSMutableString stringWithFormat:@"%c %lld ", kind, (long long)size];
+    for (NSUInteger i = 0; i < 8; i++) [entry appendFormat:@"%02x", digest[i]];
+    return entry;
+}
+
 // Content-level digest for backup verification: metadata plus every regular
 // file's bytes. Reading is streamed; a file that changes while it is hashed
-// fails with an error rather than producing a torn digest.
-static inline NSString *WQAppsSupportTreeContentSignature(NSString *path, BOOL *exists, NSString **errorOut)
+// fails with an error rather than producing a torn digest. With `listing`,
+// each item's relative path is also recorded with its own digest (see
+// WQAppsSupportListingEntry), so a changed part can say which files differ.
+static inline NSString *WQAppsSupportTreeContentSignatureListing(NSString *path, BOOL *exists,
+                                                                 NSMutableDictionary<NSString *, NSString *> *listing,
+                                                                 NSString **errorOut)
 {
     struct stat rootStat;
     if (lstat(path.fileSystemRepresentation, &rootStat) != 0) {
@@ -277,6 +415,8 @@ static inline NSString *WQAppsSupportTreeContentSignature(NSString *path, BOOL *
 
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
+    CC_SHA256_CTX itemCtx;
+    CC_SHA256_CTX *item = listing ? &itemCtx : NULL;
     uint8_t buffer[65536];
     // A pool per item: a restore walks trees of 100k+ files several times in
     // one block. The error leaves the pool in a strong local.
@@ -284,9 +424,9 @@ static inline NSString *WQAppsSupportTreeContentSignature(NSString *path, BOOL *
     int failureErrno = 0;
     for (NSString *relative in relativePaths) {
         @autoreleasepool {
-            NSString *item = [path stringByAppendingPathComponent:relative];
+            NSString *itemPath = [path stringByAppendingPathComponent:relative];
             struct stat itemStat;
-            if (lstat(item.fileSystemRepresentation, &itemStat) != 0) {
+            if (lstat(itemPath.fileSystemRepresentation, &itemStat) != 0) {
                 failure = [NSString stringWithFormat:@"Cannot inspect %@", relative];
                 break;
             }
@@ -295,14 +435,15 @@ static inline NSString *WQAppsSupportTreeContentSignature(NSString *path, BOOL *
                 failure = [NSString stringWithFormat:@"Cannot encode %@", relative];
                 break;
             }
+            if (item) CC_SHA256_Init(item);
             uint8_t tag = 'C';
-            CC_SHA256_Update(&ctx, &tag, 1);
-            WQAppsSupportHashBlob(&ctx, name, strlen(name));
-            WQAppsSupportHashU64(&ctx, (uint64_t)(itemStat.st_mode & S_IFMT));
-            WQAppsSupportHashU64(&ctx, (uint64_t)(itemStat.st_mode & 07777));
-            WQAppsSupportHashU64(&ctx, (uint64_t)itemStat.st_size);
+            WQAppsSupportHashBoth(&ctx, item, &tag, 1);
+            WQAppsSupportHashBothBlob(&ctx, item, name, strlen(name));
+            WQAppsSupportHashBothU64(&ctx, item, (uint64_t)(itemStat.st_mode & S_IFMT));
+            WQAppsSupportHashBothU64(&ctx, item, (uint64_t)(itemStat.st_mode & 07777));
+            WQAppsSupportHashBothU64(&ctx, item, (uint64_t)itemStat.st_size);
             if (S_ISREG(itemStat.st_mode)) {
-                int fd = open(item.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                int fd = open(itemPath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
                 if (fd < 0) {
                     failure = [NSString stringWithFormat:@"Cannot read %@", relative];
                     break;
@@ -319,7 +460,7 @@ static inline NSString *WQAppsSupportTreeContentSignature(NSString *path, BOOL *
                         break;
                     }
                     if (n == 0) break;
-                    CC_SHA256_Update(&ctx, buffer, (CC_LONG)n);
+                    WQAppsSupportHashBoth(&ctx, item, buffer, (CC_LONG)n);
                 }
                 struct stat finalStat;
                 if (ok && (fstat(fd, &finalStat) != 0 ||
@@ -337,12 +478,17 @@ static inline NSString *WQAppsSupportTreeContentSignature(NSString *path, BOOL *
                 }
             } else if (S_ISLNK(itemStat.st_mode)) {
                 char target[PATH_MAX];
-                ssize_t length = readlink(item.fileSystemRepresentation, target, sizeof(target) - 1);
+                ssize_t length = readlink(itemPath.fileSystemRepresentation, target, sizeof(target) - 1);
                 if (length < 0 || length >= (ssize_t)sizeof(target) - 1) {
                     failure = [NSString stringWithFormat:@"Cannot inspect link %@", relative];
                     break;
                 }
-                WQAppsSupportHashBlob(&ctx, target, (NSUInteger)length);
+                WQAppsSupportHashBothBlob(&ctx, item, target, (NSUInteger)length);
+            }
+            if (item) {
+                unsigned char itemDigest[CC_SHA256_DIGEST_LENGTH];
+                CC_SHA256_Final(itemDigest, item);
+                listing[relative] = WQAppsSupportListingEntry(itemStat.st_mode, itemStat.st_size, itemDigest);
             }
         }
         if (failure) break;
@@ -357,6 +503,65 @@ static inline NSString *WQAppsSupportTreeContentSignature(NSString *path, BOOL *
     NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
     for (NSUInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", digest[i]];
     return hex;
+}
+
+static inline NSString *WQAppsSupportTreeContentSignature(NSString *path, BOOL *exists, NSString **errorOut)
+{
+    return WQAppsSupportTreeContentSignatureListing(path, exists, nil, errorOut);
+}
+
+// What differs between two listings: sorted "added", "removed" and "changed"
+// paths. A directory whose own entry changed only because something inside it
+// was added, removed or changed is left out, so the result names the files.
+static inline NSDictionary<NSString *, NSArray<NSString *> *> *WQAppsSupportListingDiff(NSDictionary *before, NSDictionary *after)
+{
+    NSMutableArray<NSString *> *added = [NSMutableArray new], *removed = [NSMutableArray new], *changed = [NSMutableArray new];
+    for (id key in after) {
+        if (![key isKindOfClass:NSString.class]) continue;
+        id old = before[key];
+        if (!old) [added addObject:key];
+        else if (![old isEqual:after[key]]) [changed addObject:key];
+    }
+    for (id key in before)
+        if ([key isKindOfClass:NSString.class] && !after[key]) [removed addObject:key];
+    NSMutableArray<NSString *> *all = [NSMutableArray arrayWithArray:added];
+    [all addObjectsFromArray:removed];
+    [all addObjectsFromArray:changed];
+    NSIndexSet *covered = [changed indexesOfObjectsPassingTest:^BOOL(NSString *candidate, NSUInteger __unused i, BOOL *__unused stop) {
+        id entry = after[candidate];
+        if (![entry isKindOfClass:NSString.class] || ![entry hasPrefix:@"d "]) return NO;
+        NSString *prefix = [candidate stringByAppendingString:@"/"];
+        for (NSString *other in all)
+            if ([other hasPrefix:prefix]) return YES;
+        return NO;
+    }];
+    [changed removeObjectsAtIndexes:covered];
+    return @{ @"added": [added sortedArrayUsingSelector:@selector(compare:)],
+              @"removed": [removed sortedArrayUsingSelector:@selector(compare:)],
+              @"changed": [changed sortedArrayUsingSelector:@selector(compare:)] };
+}
+
+// A short human summary of a listing diff, naming at most `limit` paths
+// (prefixed with `part`), e.g. "Library: 2 changed, 1 removed (Library/Caches/a.db changed, ...)".
+static inline NSString *WQAppsSupportListingDiffSummary(NSDictionary<NSString *, NSArray<NSString *> *> *diff,
+                                                        NSString *part, NSUInteger limit)
+{
+    NSMutableArray<NSString *> *counts = [NSMutableArray new], *names = [NSMutableArray new];
+    NSUInteger total = 0;
+    for (NSString *kind in @[@"changed", @"removed", @"added"]) {
+        NSArray<NSString *> *paths = diff[kind];
+        if (!paths.count) continue;
+        total += paths.count;
+        [counts addObject:[NSString stringWithFormat:@"%lu %@", (unsigned long)paths.count, kind]];
+        for (NSString *relative in paths) {
+            if (names.count >= limit) break;
+            [names addObject:[NSString stringWithFormat:@"%@/%@ %@", part, relative, kind]];
+        }
+    }
+    if (!total) return [NSString stringWithFormat:@"%@: no file differs (only the part itself changed)", part];
+    NSString *more = total > names.count ? [NSString stringWithFormat:@", and %lu more", (unsigned long)(total - names.count)] : @"";
+    return [NSString stringWithFormat:@"%@: %@ (%@%@)", part, [counts componentsJoinedByString:@", "],
+            [names componentsJoinedByString:@", "], more];
 }
 
 static inline NSUInteger WQAppsSupportBackupSequence(NSString *name)
@@ -522,7 +727,7 @@ static inline NSString *WQAppsSupportImportRoot(NSString *dir, NSString **error)
         NSString *data = [dir stringByAppendingPathComponent:adbkBundle];
         if (WQAppsSupportIsDirectory([data stringByAppendingPathComponent:@"Documents"]) ||
             WQAppsSupportIsDirectory([data stringByAppendingPathComponent:@"Library"])) return data;
-        if (error) *error = [NSString stringWithFormat:NSLocalizedString(@"This Apps Manager backup has no Documents or Library folder for %@.", nil), adbkBundle];
+        if (error) *error = WQLocalizedFormat(@"This Apps Manager backup has no Documents or Library folder for %@.", adbkBundle);
         return nil;
     }
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -548,26 +753,29 @@ static inline NSString *WQAppsSupportImportRoot(NSString *dir, NSString **error)
         if (found.count > 1) {
             NSMutableArray *names = [NSMutableArray new];
             for (NSString *f in found) [names addObject:[f substringFromIndex:MIN(dir.length + 1, f.length)]];
-            if (error) *error = [NSString stringWithFormat:NSLocalizedString(@"It holds data of several apps (%@). Pick one of these folders instead.", nil),
-                                 [names componentsJoinedByString:@", "]];
+            if (error) *error = WQLocalizedFormat(@"It holds data of several apps (%@). Pick one of these folders instead.",
+                                                       [names componentsJoinedByString:@", "]);
             return nil;
         }
         level = next;
     }
-    if (error) *error = NSLocalizedString(@"No Documents or Library folder was found in it.", nil);
+    if (error) *error = WQLocalized(@"No Documents or Library folder was found in it.");
     return nil;
 }
 
 // Every bundle ID the imported data says it belongs to: a WQ Files backup's
-// checklist and a container's metadata file, in that order, without
+// checklist and a container's metadata file (or its unpacked stand-in), in that order, without
 // duplicates. A declaration that is present but not a valid bundle ID is
 // returned in *invalid (as text) instead; callers refuse such data.
 static inline NSArray<NSString *> *WQAppsSupportImportDeclaredBundles(NSString *root, NSString **invalid)
 {
     if (invalid) *invalid = nil;
     NSMutableArray<NSString *> *ids = [NSMutableArray new];
+    // A container metadata file unpacked from a ZIP carries the stand-in
+    // name (see WQArchive.h); it declares the same as the original.
     NSArray *sources = @[@[@".wqbackup.plist", @"BundleID"],
-                         @[@".com.apple.mobile_container_manager.metadata.plist", @"MCMMetadataIdentifier"]];
+                         @[kWQContainerMetadataName, @"MCMMetadataIdentifier"],
+                         @[kWQContainerMetadataStandIn, @"MCMMetadataIdentifier"]];
     for (NSArray *source in sources) {
         NSString *file = [root stringByAppendingPathComponent:source[0]];
         struct stat st;
@@ -609,7 +817,7 @@ static inline NSArray<NSString *> *WQAppsSupportImportIgnored(NSString *root)
 {
     NSMutableArray *ignored = [NSMutableArray new];
     for (NSString *name in [[NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
-        if ([@[@"Documents", @"Library", @".wqbackup.plist", @".com.apple.mobile_container_manager.metadata.plist", @".DS_Store"] containsObject:name]) continue;
+        if ([@[@"Documents", @"Library", @".wqbackup.plist", kWQContainerMetadataName, kWQContainerMetadataStandIn, @".DS_Store"] containsObject:name]) continue;
         [ignored addObject:name];
     }
     return ignored;

@@ -16,6 +16,10 @@ static inline UIBarButtonItemStyle wq_primary_button_style(void)
 
 dispatch_queue_t wq_io(void);
 void wq_alert(UIViewController *host, NSString *title, NSString *_Nullable message);
+// The controller to present from: an active search (UISearchController shown
+// over the host because the host defines the presentation context) counts as
+// part of the host's screen, so present from it; otherwise the host itself.
+UIViewController *wq_presentation_host(UIViewController *host);
 // Settings → Allow Deleting (on by default). When off, every delete, clear and
 // clean action is hidden or refused.
 BOOL wq_deleting_allowed(void);

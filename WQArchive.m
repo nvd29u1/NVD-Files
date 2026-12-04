@@ -603,6 +603,10 @@ BOOL wq_zip_extract(NSString *zipPath, NSString *outDir, WQArchiveIO *io, unsign
         mode_t mode = unixMade ? (mode_t)(it->external >> 16) : 0;
         if (unixMade && S_ISLNK(mode)) { skipped++; continue; }
         BOOL isDir = [it->name hasSuffix:@"/"] || [it->name hasSuffix:@"\\"] || (unixMade && S_ISDIR(mode)) || (it->external & 0x10);
+        // A container metadata file can't be created under its own name on
+        // iOS (issue #72); it is kept under the stand-in name instead.
+        if (!isDir && [rel.lastPathComponent isEqualToString:kWQContainerMetadataName])
+            rel = [rel.stringByDeletingLastPathComponent stringByAppendingPathComponent:kWQContainerMetadataStandIn];
         NSString *target = [outDir stringByAppendingPathComponent:rel];
         if (isDir) {
             if (![fm createDirectoryAtPath:target withIntermediateDirectories:YES attributes:nil error:nil]) {

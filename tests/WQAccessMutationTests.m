@@ -347,6 +347,47 @@ int main(void)
             check(wq_enumerate(base, 1, nil, nil) != nil, @"explicit small bound still supports successful empty enumeration");
             check(wq_enumerate(base, INT64_MAX, nil, nil) == nil, @"overflowing scan bound is rejected before work dispatch");
             wq_test_volume_limit = -1;
+
+            // Permissions: rwx bits only, on the selected file or folder.
+            NSString *modeFile = [base stringByAppendingPathComponent:@"mode-file"];
+            put(modeFile, @"mode");
+            check(chmod(modeFile.fileSystemRepresentation, 0600) == 0, @"prepare mode fixture");
+            struct stat modeStat;
+            NSDictionary *modeIdentity = wq_item_identity(modeFile);
+            check(wq_chmod_expecting(modeFile, 0644, modeIdentity, &error) &&
+                  lstat(modeFile.fileSystemRepresentation, &modeStat) == 0 && (modeStat.st_mode & 07777) == 0644,
+                  @"chmod sets the requested bits");
+            check(has(modeFile, @"mode"), @"chmod leaves the contents alone");
+            check(!wq_chmod_expecting(modeFile, 01644, nil, &error) && !wq_chmod_expecting(modeFile, 04755, nil, &error) &&
+                  lstat(modeFile.fileSystemRepresentation, &modeStat) == 0 && (modeStat.st_mode & 07777) == 0644,
+                  @"chmod refuses setuid/sticky requests");
+            NSString *modeDir = [base stringByAppendingPathComponent:@"mode-dir"];
+            check([fm createDirectoryAtPath:modeDir withIntermediateDirectories:NO attributes:nil error:nil], @"create mode folder");
+            check(wq_chmod_expecting(modeDir, 0750, wq_item_identity(modeDir), &error) &&
+                  lstat(modeDir.fileSystemRepresentation, &modeStat) == 0 && (modeStat.st_mode & 0777) == 0750,
+                  @"chmod works on folders");
+            check(chmod(modeDir.fileSystemRepresentation, 0755) == 0, @"reset mode folder");
+            // A different file at the selected path is not touched.
+            check([fm removeItemAtPath:modeFile error:nil], @"remove selected mode file");
+            put(modeFile, @"other");
+            check(chmod(modeFile.fileSystemRepresentation, 0600) == 0, @"prepare replacement mode file");
+            error = nil;
+            check(!wq_chmod_expecting(modeFile, 0666, modeIdentity, &error) && error.length &&
+                  lstat(modeFile.fileSystemRepresentation, &modeStat) == 0 && (modeStat.st_mode & 0777) == 0600,
+                  @"chmod refuses a replaced item");
+            NSString *modeLink = [base stringByAppendingPathComponent:@"mode-link"];
+            check(symlink(modeFile.fileSystemRepresentation, modeLink.fileSystemRepresentation) == 0, @"create mode link");
+            check(!wq_chmod_expecting(modeLink, 0666, nil, &error) &&
+                  lstat(modeFile.fileSystemRepresentation, &modeStat) == 0 && (modeStat.st_mode & 0777) == 0600,
+                  @"chmod refuses links and never changes their target");
+            NSString *storedBackup = backups().firstObject;
+            if (storedBackup) {
+                check(lstat(storedBackup.fileSystemRepresentation, &modeStat) == 0, @"inspect backup storage file");
+                mode_t storedMode = modeStat.st_mode & 0777;
+                check(!wq_chmod_expecting(storedBackup, 0777, nil, &error) &&
+                      lstat(storedBackup.fileSystemRepresentation, &modeStat) == 0 && (modeStat.st_mode & 0777) == storedMode,
+                      @"chmod refuses backup storage");
+            }
         } @finally {
             wq_test_mutation_hook = nil;
             wq_test_stream_hook = nil;

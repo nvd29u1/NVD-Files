@@ -167,6 +167,11 @@ if compgen -G "$ROOT/themes/*.wqtheme" >/dev/null; then
     mkdir -p "$APP/Themes"
     cp "$ROOT"/themes/*.wqtheme "$APP/Themes/"
 fi
+# Every version's release notes ship in the app (Settings → Release Notes, #75).
+if compgen -G "$ROOT/RELEASE_NOTES_*.md" >/dev/null; then
+    mkdir -p "$APP/ReleaseNotes"
+    cp "$ROOT"/RELEASE_NOTES_*.md "$APP/ReleaseNotes/"
+fi
 plutil -convert binary1 "$APP/Info.plist"
 codesign -f -s - --entitlements entitlements.plist "$APP"
 

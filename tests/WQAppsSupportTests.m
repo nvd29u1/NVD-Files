@@ -192,6 +192,44 @@ static void TestTreeSignatures(void)
 }
 
 
+// A copy that doesn't match names each difference, by the signature's rules.
+static void TestTreeShapeDifferences(void)
+{
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *base = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                      [@"WQAppsDiff-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    NSString *src = [base stringByAppendingPathComponent:@"src"];
+    NSString *dst = [base stringByAppendingPathComponent:@"dst"];
+    @try {
+        WQCheck([fm createDirectoryAtPath:[src stringByAppendingPathComponent:@"Caches"] withIntermediateDirectories:YES attributes:nil error:nil]);
+        NSData *data = [@"abc" dataUsingEncoding:NSUTF8StringEncoding];
+        WQCheck([data writeToFile:[src stringByAppendingPathComponent:@"Caches/a"] atomically:NO]);
+        WQCheck([data writeToFile:[src stringByAppendingPathComponent:@"b"] atomically:NO]);
+        WQCheck([fm copyItemAtPath:src toPath:dst error:nil]);
+        NSUInteger total = 99;
+        WQCheck(WQAppsSupportTreeShapeDifferences(src, dst, 20, &total).count == 0 && total == 0);
+
+        WQCheck([fm removeItemAtPath:[dst stringByAppendingPathComponent:@"Caches/a"] error:nil]);
+        WQCheck([[@"abcd" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:[dst stringByAppendingPathComponent:@"b"] atomically:NO]);
+        WQCheck(chmod([dst stringByAppendingPathComponent:@"Caches"].fileSystemRepresentation, 0700) == 0);
+        WQCheck([data writeToFile:[dst stringByAppendingPathComponent:@"extra"] atomically:NO]);
+        // The container metadata file is never compared.
+        WQCheck([data writeToFile:[dst stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"] atomically:NO]);
+        NSArray *lines = WQAppsSupportTreeShapeDifferences(src, dst, 20, &total);
+        WQCheck(total == 4 && lines.count == 4);
+        WQCheck([lines[0] hasPrefix:@"Caches: folder 0755 -> folder 0700"]);
+        WQCheck([lines[1] hasPrefix:@"Caches/a: missing in the copy (file "]);
+        WQCheck([lines[2] isEqualToString:@"b: file 0644 3 bytes -> file 0644 4 bytes"]);
+        WQCheck([lines[3] hasPrefix:@"extra: only in the copy"]);
+        WQCheck(WQAppsSupportTreeShapeDifferences(src, dst, 1, &total).count == 1 && total == 4);
+        // The signature and the listing agree on what counts as a difference.
+        NSString *error = nil;
+        WQCheck(![WQAppsSupportTreeSignature(src, NO, NULL, &error) isEqualToString:WQAppsSupportTreeSignature(dst, NO, NULL, &error)]);
+    } @finally {
+        [fm removeItemAtPath:base error:nil];
+    }
+}
+
 static void TestImportRoot(void)
 {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -227,6 +265,13 @@ static void TestImportRoot(void)
     WQCheck([WQAppsSupportImportRoot([base stringByAppendingPathComponent:@"deep"], &error) isEqualToString:deep]);
     WQCheck([WQAppsSupportImportDeclaredBundle(deep) isEqualToString:@"com.example.app"]);
     WQCheck(WQAppsSupportImportDeclaredBundle(direct) == nil);
+    // Issue #72: metadata unpacked from a ZIP carries the stand-in name and
+    // still declares the app; it isn't listed as left out.
+    mk(@"standin/Documents");
+    file([@"standin" stringByAppendingPathComponent:kWQContainerMetadataStandIn], @{@"MCMMetadataIdentifier": @"com.example.other"});
+    NSString *standin = [base stringByAppendingPathComponent:@"standin"];
+    WQCheck([WQAppsSupportImportDeclaredBundle(standin) isEqualToString:@"com.example.other"]);
+    WQCheck(WQAppsSupportImportIgnored(standin).count == 0);
     // CR-06: every declaration counts; conflicts and invalid IDs are visible.
     mk(@"both/Documents");
     file(@"both/.wqbackup.plist", @{@"BundleID": @"com.example.a"});
@@ -309,6 +354,121 @@ static void TestImportRoot(void)
     [fm removeItemAtPath:base error:nil];
 }
 
+static void TestContentListing(void)
+{
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *base = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                      [NSString stringWithFormat:@"WQAppsListing-%@", NSUUID.UUID.UUIDString]];
+    NSString *part = [base stringByAppendingPathComponent:@"Library"];
+    void (^write)(NSString *, NSString *) = ^(NSString *relative, NSString *text) {
+        NSString *path = [part stringByAppendingPathComponent:relative];
+        [fm createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+        [[text dataUsingEncoding:NSUTF8StringEncoding] writeToFile:path atomically:NO];
+    };
+    write(@"Preferences/app.plist", @"prefs");
+    write(@"Caches/a.db", @"aaaa");
+    write(@"Caches/b.db", @"bbbb");
+    write(@"Caches/c.db", @"cccc");
+
+    BOOL exists = NO;
+    NSString *error = nil;
+    NSMutableDictionary *before = [NSMutableDictionary new];
+    NSString *plain = WQAppsSupportTreeContentSignature(part, &exists, &error);
+    NSString *listed = WQAppsSupportTreeContentSignatureListing(part, &exists, before, &error);
+    // Recording a listing never changes the part digest stored in manifests.
+    WQCheck(plain && [plain isEqualToString:listed]);
+    WQCheck(before.count == 6);
+    WQCheck([before[@"Caches/a.db"] hasPrefix:@"f 4 "]);
+    WQCheck([before[@"Caches"] hasPrefix:@"d "]);
+    NSDictionary *same = WQAppsSupportListingDiff(before, before);
+    WQCheck([same[@"added"] count] == 0 && [same[@"removed"] count] == 0 && [same[@"changed"] count] == 0);
+
+    write(@"Caches/a.db", @"aaab");                 // same size, other bytes
+    [fm removeItemAtPath:[part stringByAppendingPathComponent:@"Caches/b.db"] error:nil];
+    write(@"Caches/new/d.db", @"d");
+    NSMutableDictionary *after = [NSMutableDictionary new];
+    NSString *edited = WQAppsSupportTreeContentSignatureListing(part, &exists, after, &error);
+    WQCheck(edited && ![edited isEqualToString:plain]);
+    NSDictionary *diff = WQAppsSupportListingDiff(before, after);
+    WQCheck([diff[@"changed"] isEqualToArray:@[@"Caches/a.db"]]);   // Caches itself is left out
+    WQCheck([diff[@"removed"] isEqualToArray:@[@"Caches/b.db"]]);
+    BOOL addedBoth = [diff[@"added"] isEqualToArray:(@[@"Caches/new", @"Caches/new/d.db"])];
+    WQCheck(addedBoth);
+
+    NSString *summary = WQAppsSupportListingDiffSummary(diff, @"Library", 2);
+    WQCheck([summary isEqualToString:@"Library: 1 changed, 1 removed, 2 added "
+                                     @"(Library/Caches/a.db changed, Library/Caches/b.db removed, and 2 more)"]);
+    // A directory that changed on its own (here: its mode) is still named.
+    NSDictionary *modeOnly = WQAppsSupportListingDiff(@{ @"Caches": @"d 96 00" }, @{ @"Caches": @"d 96 11" });
+    WQCheck([modeOnly[@"changed"] isEqualToArray:@[@"Caches"]]);
+    WQCheck([WQAppsSupportListingDiffSummary(@{}, @"Library", 3) hasPrefix:@"Library: no file differs"]);
+    [fm removeItemAtPath:base error:nil];
+}
+
+static void TestAppGroups(void)
+{
+    WQCheck(WQAppsSupportIsGroupID(@"group.net.whatsapp.WhatsApp.shared"));
+    WQCheck(!WQAppsSupportIsGroupID(@"net.whatsapp.WhatsApp"));
+    WQCheck(!WQAppsSupportIsGroupID(@"group."));
+    WQCheck(!WQAppsSupportIsGroupID(@"group.../x"));
+    WQCheck([WQAppsSupportBackupParts(@"group.com.example") isEqualToArray:@[@"Group"]]);
+    WQCheck([WQAppsSupportBackupParts(@"com.example.app") isEqualToArray:(@[@"Documents", @"Library"])]);
+
+    // The name ties a group to its app; a shared developer prefix is weaker,
+    // and Apple's own prefix ties nothing together.
+    WQCheck(WQAppsSupportGroupRelation(@"group.net.whatsapp.WhatsApp.shared", @"net.whatsapp.WhatsApp") == 2);
+    WQCheck(WQAppsSupportGroupRelation(@"group.ph.telegra.Telegraph", @"ph.telegra.Telegraph") == 2);
+    WQCheck(WQAppsSupportGroupRelation(@"group.com.Example", @"com.example.app") == 2);
+    WQCheck(WQAppsSupportGroupRelation(@"group.com.google.common", @"com.google.Translate") == 1);
+    WQCheck(WQAppsSupportGroupRelation(@"group.com.apple.notes", @"com.apple.mobilesafari") == 0);
+    WQCheck(WQAppsSupportGroupRelation(@"group.org.other.app", @"com.example.app") == 0);
+    WQCheck(WQAppsSupportGroupRelation(@"com.example.app", @"com.example.app") == 0);
+
+    // A group backup has exactly the Group part and says it is one; an app
+    // backup can't claim to be a group's, and the reverse.
+    NSString *error = nil;
+    NSArray *parts = nil;
+    NSDictionary *group = @{ @"Complete": @YES, @"Format": @1, @"BundleID": @"group.com.example",
+                             @"Created": [NSDate dateWithTimeIntervalSinceReferenceDate:100],
+                             @"Parts": @[@"Group"], @"PartHashes": @{ @"Group": @"aa" }, @"Kind": @"AppGroup" };
+    WQCheck(WQAppsSupportManifestFields(group, @"group.com.example", &parts, &error));
+    WQCheck([parts isEqualToArray:@[@"Group"]]);
+    NSMutableDictionary *noKind = [group mutableCopy];
+    [noKind removeObjectForKey:@"Kind"];
+    WQCheck(!WQAppsSupportManifestFields(noKind, @"group.com.example", NULL, &error));
+    NSMutableDictionary *appParts = [group mutableCopy];
+    appParts[@"Parts"] = @[@"Documents"];
+    appParts[@"PartHashes"] = @{ @"Documents": @"aa" };
+    WQCheck(!WQAppsSupportManifestFields(appParts, @"group.com.example", NULL, &error));
+    NSMutableDictionary *appClaimsGroup = [WQBaseManifest() mutableCopy];
+    appClaimsGroup[@"Kind"] = @"AppGroup";
+    WQCheck(!WQAppsSupportManifestFields(appClaimsGroup, @"com.example.app", NULL, &error));
+    NSMutableDictionary *appWithGroupPart = [WQBaseManifest() mutableCopy];
+    appWithGroupPart[@"Parts"] = @[@"Group"];
+    WQCheck(!WQAppsSupportManifestFields(appWithGroupPart, @"com.example.app", NULL, &error));
+
+    // A container's metadata file at the top of a tree is iOS's: it is not
+    // part of the hashes, so a group folder and its backup compare equal.
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *base = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                      [@"WQAppGroupTests-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    NSString *live = [base stringByAppendingPathComponent:@"live"], *copy = [base stringByAppendingPathComponent:@"copy"];
+    for (NSString *dir in @[live, copy]) {
+        WQCheck([fm createDirectoryAtPath:[dir stringByAppendingPathComponent:@"Library"] withIntermediateDirectories:YES attributes:nil error:nil]);
+        WQCheck([[@"chat" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:[dir stringByAppendingPathComponent:@"ChatStorage.sqlite"] atomically:YES]);
+    }
+    WQCheck([[@"meta" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:[live stringByAppendingPathComponent:kWQContainerMetadataName] atomically:YES]);
+    BOOL exists = NO;
+    NSString *liveContent = WQAppsSupportTreeContentSignature(live, &exists, &error);
+    NSString *copyContent = WQAppsSupportTreeContentSignature(copy, &exists, &error);
+    WQCheck(liveContent && [liveContent isEqualToString:copyContent]);
+    WQCheck([WQAppsSupportTreeSignature(live, NO, &exists, &error) isEqualToString:WQAppsSupportTreeSignature(copy, NO, &exists, &error)]);
+    // Deeper down, a file with that name is ordinary content.
+    WQCheck([[@"meta" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:[[live stringByAppendingPathComponent:@"Library"] stringByAppendingPathComponent:kWQContainerMetadataName] atomically:YES]);
+    WQCheck(![WQAppsSupportTreeContentSignature(live, &exists, &error) isEqualToString:copyContent]);
+    [fm removeItemAtPath:base error:nil];
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -317,7 +477,10 @@ int main(void)
         TestBundleIdentifiers();
         TestJournalStates();
         TestTreeSignatures();
+        TestTreeShapeDifferences();
+        TestContentListing();
         TestImportRoot();
+        TestAppGroups();
         if (failures) {
             fprintf(stderr, "%d Apps regression check(s) failed\n", failures);
             return 1;

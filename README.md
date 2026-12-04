@@ -13,7 +13,7 @@
 
 **NVD Files** là trình quản lý file cho iOS: duyệt file của app, quản lý dữ liệu
 app và dọn bộ nhớ đệm — không cần jailbreak. Bản cá nhân hoá từ
-[WQFiles v0.9.30](https://github.com/kolbicz/WQFiles) của kolbicz, giao diện
+[WQFiles v0.9.32](https://github.com/kolbicz/WQFiles) của kolbicz, giao diện
 tiếng Việt, logo lợn, chỉ giữ 2 ngôn ngữ Việt + Anh.
 
 Nhờ kỹ thuật `worse_query`, app mở được thư mục dữ liệu của các app khác, App
@@ -25,8 +25,17 @@ Group, Extension Data và Internal Daemons. Tính năng chính:
   thư mục/file của mình vào danh sách dọn, chọn dọn luôn hoặc dọn tay.
 - **Custom inspectors** — chương trình JavaScript nhỏ (Open As → Custom
   Inspector), chỉ đọc, không mạng, giới hạn 2 giây.
-- **Phím tắt (Shortcuts)** — 10 tác vụ trong app Phím tắt (liệt kê thư mục, lấy/lưu/sao chép/di chuyển/đổi tên/xoá file, dọn bộ nhớ đệm app, sao lưu dữ liệu app). Bản build 13 đã có `Metadata.appintents` (tạo trên macOS bằng GitHub Actions) nên các tác vụ hiện trong app Phím tắt.
+- **Phím tắt (Shortcuts)** — 10 tác vụ trong app Phím tắt (liệt kê thư mục, lấy/lưu/sao chép/di chuyển/đổi tên/xoá file, dọn bộ nhớ đệm app, sao lưu dữ liệu app). Bản build 14 đã có `Metadata.appintents` (tạo trên macOS bằng GitHub Actions) nên các tác vụ hiện trong app Phím tắt.
 - **Biểu tượng từ App Store** — tuỳ chọn, tắt mặc định: lấy icon app khác từ App Store của Apple thay cho biểu tượng giữ chỗ.
+- **Sao lưu Nhóm ứng dụng** — sao lưu/khôi phục dữ liệu Nhóm ứng dụng của app
+  (ví dụ đoạn chat và ảnh WhatsApp giữ ở đó), tách riêng với bản sao lưu của
+  chính app.
+- **Sửa quyền tệp** — trong Xem thông tin, đổi quyền Đọc/Ghi/Thực thi cho Chủ
+  sở hữu, Nhóm và Mọi người, hoặc nhập số bát phân như `644` / `755`.
+- **Ghi chú phát hành trong app** — Cài đặt → Ghi chú phát hành, đọc được khi
+  không có mạng.
+- **Hiệu ứng Siri** — dải hoạt ảnh Siri (Metal) dưới khung chào ở màn chính,
+  trong thẻ kính với viền sáng màu mận; nút tròn đổi giữa Wave và Fluid Dots.
 - **Trình sửa Plist / Hex / SQLite**, nén ZIP, tìm trong thư mục, file lớn
   nhất, Get Info (kèm SHA-256), Mục yêu thích, Đã xoá gần đây, trình phát
   media, tô sáng cú pháp, chia sẻ qua Wi-Fi, giao diện theo chủ đề.
@@ -70,7 +79,7 @@ Giấy phép **GPL-3.0** (xem file `LICENSE`). Mã nguồn gốc thuộc về ko
 
 **NVD Files** is a file manager for iOS: browse app files, manage app data and
 clean caches — no jailbreak required. A personalised build based on
-[WQFiles v0.9.30](https://github.com/kolbicz/WQFiles) by kolbicz, with a
+[WQFiles v0.9.32](https://github.com/kolbicz/WQFiles) by kolbicz, with a
 Vietnamese interface, a pig logo, and only Vietnamese + English kept.
 
 Built on the `worse_query` technique, it opens other apps' data folders, App
@@ -82,8 +91,16 @@ Groups, Extension Data and Internal Daemons. Main features:
   to the clean list, always selected or selected by hand.
 - **Custom inspectors** — small JavaScript programs (Open As → Custom
   Inspector), read-only, no network, 2-second limit.
-- **Shortcuts** — 10 actions in the Shortcuts app (list folder, get/save/copy/move/rename/delete files, clean app caches, back up app data). Build 13 includes `Metadata.appintents` (generated on macOS via GitHub Actions), so the actions appear in the Shortcuts app.
+- **Shortcuts** — 10 actions in the Shortcuts app (list folder, get/save/copy/move/rename/delete files, clean app caches, back up app data). Build 14 includes `Metadata.appintents` (generated on macOS via GitHub Actions), so the actions appear in the Shortcuts app.
 - **App Store Icons** — optional, off by default: fetches other apps' icons from Apple's App Store instead of the placeholder.
+- **App Group backups** — back up/restore an app's App Group data (e.g.
+  WhatsApp chats and media live there), separate from the app's own backup.
+- **Change file permissions** — in Get Info, toggle Read/Write/Execute for
+  Owner, Group and Everyone, or type an octal value like `644` / `755`.
+- **Release notes in the app** — Settings → Release Notes, readable offline.
+- **Siri effect** — a Siri animation strip (Metal) under the hero on the home
+  screen, in a glass card with a plum glowing border; the round button
+  switches between Wave and Fluid Dots.
 - **Plist / Hex / SQLite editors**, ZIP, search inside folders, largest
   files, Get Info (with SHA-256), Favorites, Recently Deleted, media player,
   syntax highlighting, Wi-Fi Sharing, themes.
