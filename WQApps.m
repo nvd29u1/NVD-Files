@@ -874,6 +874,8 @@ static BOOL wq_dir_size_cancellable(NSString *dir, NSString *taskID, WQScanCance
     // NVD 3.0.0 build 2: no Siri strip in the table header — while a
     // scan runs, the Siri Wave is the background of the progress header
     // below (WQProgressHeaderView, WQUI.m), replacing its progress bar.
+    // NVD 3.0.0 build 3: when the scan stops the wave leaves but the
+    // beam border and the transparent background stay on that header.
     self.tableView.tableHeaderView = wq_device_header(self.view.bounds.size.width);
     self.tableView.sectionHeaderTopPadding = 0;   // the device header already leaves space
     self.refreshControl = [UIRefreshControl new];

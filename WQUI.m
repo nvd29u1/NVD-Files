@@ -1065,21 +1065,27 @@ void wq_set_tab_busy(UIViewController *tabRoot, NSString *title, WQTabBusy state
 // background and the BorderBeam is its border — the old progress bar is
 // removed for the duration (the wave itself is the progress display, the
 // status text sits on it in white with a shadow so it stays readable).
-// When the scan stops, the wave and beam leave the hierarchy entirely
-// (the animation never runs idle) and the header is plain again, exactly
-// as before. Without Metal/shaders the plain bar stays as the fallback.
+// NVD 3.0.0 build 3: when the scan stops the wave leaves but the beam
+// border and the transparent background stay on the header. Without
+// Metal/shaders the plain bar stays as the fallback.
 @implementation WQProgressHeaderView {
     UILabel *_label;
     UIProgressView *_bar;
     UIStackView *_stack;
     UIView *_waveView;   // Siri Wave background, only while scanning
-    UIView *_beamView;   // BorderBeam border of this header, only while scanning
-    BOOL _waveActive, _waveTried;
+    UIView *_beamView;   // BorderBeam border: while scanning, and when idle after a scan
+    BOOL _waveActive, _waveTried, _beamTried;
 }
 
 - (instancetype)initWithReuseIdentifier:(NSString *)reuseIdentifier
 {
     if ((self = [super initWithReuseIdentifier:reuseIdentifier])) {
+        // NVD 3.0.0 build 3: transparent background in Prism mode, like
+        // the list cells — the BorderBeam is the header's outline.
+        if (wq_prism_enabled()) {
+            self.backgroundColor = [UIColor clearColor];
+            self.contentView.backgroundColor = [UIColor clearColor];
+        }
         _label = [UILabel new];
         _label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
         _label.adjustsFontForContentSizeCategory = YES;
@@ -1104,26 +1110,37 @@ void wq_set_tab_busy(UIViewController *tabRoot, NSString *title, WQTabBusy state
     return self;
 }
 
-- (void)installWaveConstraints
+- (void)ensureBeam
 {
-    // The wave card hugs the stack (the label, once the bar hides) with a
-    // little padding, so it sizes itself and never covers anything else.
-    NSMutableArray<NSLayoutConstraint *> *c = [NSMutableArray new];
-    for (UIView *v in @[_waveView, _beamView]) {
-        if (!v) continue;
-        [c addObjectsFromArray:@[
-            [v.leadingAnchor constraintEqualToAnchor:_stack.leadingAnchor constant:-12],
-            [v.trailingAnchor constraintEqualToAnchor:_stack.trailingAnchor constant:12],
-            [v.topAnchor constraintEqualToAnchor:_stack.topAnchor constant:-6],
-            [v.bottomAnchor constraintEqualToAnchor:_stack.bottomAnchor constant:6],
-        ]];
-    }
-    [NSLayoutConstraint activateConstraints:c];
+    // Creates the beam border lazily (Metal only); a no-op afterwards.
+    if (_beamView || _beamTried) return;
+    _beamTried = YES;
+    _beamView = nvd_beam_border_view(10);
+    if (_beamView) _beamView.translatesAutoresizingMaskIntoConstraints = NO;
+}
+
+- (void)insertOverlayView:(UIView *)view
+{
+    // Inserts an overlay (wave or beam) behind the stack if it is not
+    // already there, hugging the stack (the label, once the bar hides)
+    // with a little padding, so it sizes itself and never covers anything
+    // else. Constraints are installed at insertion time (they are
+    // discarded when the view leaves the hierarchy, so re-inserting needs
+    // them again).
+    if (!view || view.superview == self.contentView) return;
+    [self.contentView insertSubview:view belowSubview:_stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [view.leadingAnchor constraintEqualToAnchor:_stack.leadingAnchor constant:-12],
+        [view.trailingAnchor constraintEqualToAnchor:_stack.trailingAnchor constant:12],
+        [view.topAnchor constraintEqualToAnchor:_stack.topAnchor constant:-6],
+        [view.bottomAnchor constraintEqualToAnchor:_stack.bottomAnchor constant:6],
+    ]];
 }
 
 - (void)setWaveActive:(BOOL)active
 {
-    if (active == _waveActive) return;
+    if (active && _waveActive) return;
+    if (!active && !_waveActive && _beamView.superview == self.contentView) return;
     if (active && !_waveTried) {
         _waveTried = YES;
         _waveView = nvd_siri_wave_view();
@@ -1132,19 +1149,20 @@ void wq_set_tab_busy(UIViewController *tabRoot, NSString *title, WQTabBusy state
             _waveView.layer.cornerRadius = 10;
             _waveView.layer.masksToBounds = YES;
             _waveView.alpha = 0.85;   // dim the wave slightly: white text stays readable
-            _beamView = nvd_beam_border_view(10);
-            if (_beamView) _beamView.translatesAutoresizingMaskIntoConstraints = NO;
         }
     }
     if (active && !_waveView) return;   // no Metal: the plain bar stays
     _waveActive = active;
     if (active) {
-        [self.contentView insertSubview:_waveView atIndex:0];
-        if (_beamView) [self.contentView insertSubview:_beamView atIndex:1];
-        [self installWaveConstraints];
+        [self ensureBeam];
+        [self insertOverlayView:_waveView];
+        [self insertOverlayView:_beamView];
     } else {
+        // NVD 3.0.0 build 3: when the scan stops the wave leaves but the
+        // beam border and the transparent background stay on the header.
         [_waveView removeFromSuperview];
-        [_beamView removeFromSuperview];
+        [self ensureBeam];
+        [self insertOverlayView:_beamView];
     }
     _label.textColor = active ? UIColor.whiteColor : UIColor.secondaryLabelColor;
     _label.shadowColor = active ? [UIColor.blackColor colorWithAlphaComponent:0.7] : nil;

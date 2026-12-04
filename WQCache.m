@@ -462,10 +462,11 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
 // card's background (it replaces the old dark fill and the blue progress
 // bar) and the BorderBeam is the card's border. The caption, total and
 // status sit on the wave in white with a shadow so they stay readable.
-// When idle the wave and beam leave the hierarchy entirely (the animation
-// never runs idle) and the card is plain again, with the bar back to
-// showing the selected share. Without Metal/shaders the plain card and
-// bar stay as the fallback.
+// NVD 3.0.0 build 3: when the scan is done the wave leaves but the beam
+// border and the transparent background stay on the card (the system
+// grouped fill is gone in Prism mode, like the list cells) — only the
+// wave stops when idle. Without Metal/shaders the plain card and bar
+// stay as the fallback.
 @interface WQSummaryCell : UITableViewCell
 @property (nonatomic, strong) UILabel *captionLabel, *totalLabel, *statusLabel;
 @property (nonatomic, strong) UIProgressView *bar;
@@ -478,14 +479,18 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
 @implementation WQSummaryCell {
     UIStackView *_stack;
     UIView *_waveView;   // Siri Wave background, only while busy
-    UIView *_beamView;   // BorderBeam border of this card, only while busy
-    BOOL _waveActive, _waveTried;
+    UIView *_beamView;   // BorderBeam border: while busy, and when idle after a scan
+    BOOL _waveActive, _waveTried, _beamTried;
 }
 
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier
 {
     if ((self = [super initWithStyle:style reuseIdentifier:reuseIdentifier])) {
         self.selectionStyle = UITableViewCellSelectionStyleNone;
+        // NVD 3.0.0 build 3: transparent background in Prism mode (the
+        // system grouped fill is gone, like the list cells) — the
+        // BorderBeam is the card's outline.
+        if (wq_prism_enabled()) self.backgroundColor = [UIColor clearColor];
         _captionLabel = [UILabel new];
         _captionLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
         _captionLabel.textColor = UIColor.secondaryLabelColor;
@@ -521,26 +526,36 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
     return self;
 }
 
-- (void)installWaveConstraints
+- (void)ensureBeam
 {
-    // The wave card hugs the stack with a little padding, so it sizes
-    // itself with the content and never covers anything else.
-    NSMutableArray<NSLayoutConstraint *> *c = [NSMutableArray new];
-    for (UIView *v in @[_waveView, _beamView]) {
-        if (!v) continue;
-        [c addObjectsFromArray:@[
-            [v.leadingAnchor constraintEqualToAnchor:_stack.leadingAnchor constant:-12],
-            [v.trailingAnchor constraintEqualToAnchor:_stack.trailingAnchor constant:12],
-            [v.topAnchor constraintEqualToAnchor:_stack.topAnchor constant:-8],
-            [v.bottomAnchor constraintEqualToAnchor:_stack.bottomAnchor constant:8],
-        ]];
-    }
-    [NSLayoutConstraint activateConstraints:c];
+    // Creates the beam border lazily (Metal only); a no-op afterwards.
+    if (_beamView || _beamTried) return;
+    _beamTried = YES;
+    _beamView = nvd_beam_border_view(10);
+    if (_beamView) _beamView.translatesAutoresizingMaskIntoConstraints = NO;
+}
+
+- (void)insertOverlayView:(UIView *)view
+{
+    // Inserts an overlay (wave or beam) behind the stack if it is not
+    // already there, hugging the stack with a little padding, so it sizes
+    // itself with the content and never covers anything else. Constraints
+    // are installed at insertion time (they are discarded when the view
+    // leaves the hierarchy, so re-inserting needs them again).
+    if (!view || view.superview == self.contentView) return;
+    [self.contentView insertSubview:view belowSubview:_stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [view.leadingAnchor constraintEqualToAnchor:_stack.leadingAnchor constant:-12],
+        [view.trailingAnchor constraintEqualToAnchor:_stack.trailingAnchor constant:12],
+        [view.topAnchor constraintEqualToAnchor:_stack.topAnchor constant:-8],
+        [view.bottomAnchor constraintEqualToAnchor:_stack.bottomAnchor constant:8],
+    ]];
 }
 
 - (BOOL)setWaveActive:(BOOL)active
 {
-    if (active == _waveActive) return _waveActive;
+    if (active && _waveActive) return YES;
+    if (!active && !_waveActive && _beamView.superview == self.contentView) return NO;
     if (active && !_waveTried) {
         _waveTried = YES;
         _waveView = nvd_siri_wave_view();
@@ -549,19 +564,20 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
             _waveView.layer.cornerRadius = 10;
             _waveView.layer.masksToBounds = YES;
             _waveView.alpha = 0.85;   // dim the wave slightly: white text stays readable
-            _beamView = nvd_beam_border_view(10);
-            if (_beamView) _beamView.translatesAutoresizingMaskIntoConstraints = NO;
         }
     }
     if (active && !_waveView) return NO;   // no Metal: the plain card and bar stay
     _waveActive = active;
     if (active) {
-        [self.contentView insertSubview:_waveView atIndex:0];
-        if (_beamView) [self.contentView insertSubview:_beamView atIndex:1];
-        [self installWaveConstraints];
+        [self ensureBeam];
+        [self insertOverlayView:_waveView];
+        [self insertOverlayView:_beamView];
     } else {
+        // NVD 3.0.0 build 3: when the scan is done the wave leaves but
+        // the beam border and the transparent background stay on the card.
         [_waveView removeFromSuperview];
-        [_beamView removeFromSuperview];
+        [self ensureBeam];
+        [self insertOverlayView:_beamView];
     }
     UIColor *text = active ? UIColor.whiteColor : UIColor.secondaryLabelColor;
     UIColor *shadow = active ? [UIColor.blackColor colorWithAlphaComponent:0.7] : nil;
@@ -1214,6 +1230,8 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
         // background and replaces the bar (when Metal is unavailable the
         // wave stays off and the bar stays, as before); when idle the bar
         // is back to showing the selected share.
+        // NVD 3.0.0 build 3: when idle the wave is gone but the beam
+        // border and the transparent background stay on the card.
         cell.bar.hidden = [cell setWaveActive:busy];
         cell.statusLabel.text = _status ?: _result
             ?: WQLocalizedFormat(n == 1 ? @"%@ selected in %lu item" : @"%@ selected in %lu items",

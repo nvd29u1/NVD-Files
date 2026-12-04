@@ -1,5 +1,9 @@
 # NVD Files 3.0.0
 
+Bản 3.0.0 build 3: quét xong vẫn giữ viền BorderBeam và nền trong suốt trên thẻ kết quả quét.
+
+- **Giữ viền BorderBeam và nền trong suốt sau khi quét:** hết quét, sóng Siri tắt nhưng viền sáng BorderBeam và nền trong suốt (lộ gradient màu mận phía sau) vẫn ở lại trên thẻ **"Có thể giải phóng"** (màn Dọn bộ nhớ đệm) và trên tiêu đề tiến độ (màn Ứng dụng). Thanh xanh báo tỉ lệ đã chọn lúc rảnh vẫn như cũ.
+
 Bản 3.0.0 build 2: bỏ hẳn dải hiệu ứng Siri trang trí ở đầu màn quét; sóng Siri chỉ còn làm nền của thẻ đang tải, thay thế hẳn nền cũ và thanh tiến độ cũ.
 
 ## Mới
