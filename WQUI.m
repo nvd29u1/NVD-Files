@@ -68,31 +68,6 @@ UIView *wq_device_header(CGFloat width)
     return box;
 }
 
-// NVD 3.0.0 build 1: table header for the scan screens (Cache Cleaner,
-// Apps). Device strip on top, Siri animation strip below it with the
-// table's 16 pt side margins — the strip never covers the scan total,
-// the progress bar or the app rows, which all live in the table below
-// this header. nvd_siri_strip_view() returns nil when Metal or the
-// shader library is unavailable; then the header is just the device
-// strip, same height as wq_device_header.
-UIView *wq_scan_header(CGFloat width)
-{
-    UIView *device = wq_device_header(width);
-    CGFloat deviceH = kWQDeviceStripHeight + 16;
-    UIView *siri = nvd_siri_strip_view();
-    CGFloat height = deviceH;
-    if (siri) height = deviceH + 8 + 72 + 16;
-    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, height)];
-    device.frame = CGRectMake(0, 0, width, deviceH);
-    [box addSubview:device];
-    if (siri) {
-        siri.frame = CGRectMake(16, deviceH + 8, width - 32, 72);
-        siri.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        [box addSubview:siri];
-    }
-    return box;
-}
-
 // Private: app icon by bundle id (in UIKit; guarded with respondsToSelector).
 @interface UIImage (WQPrivate)
 + (UIImage *)_applicationIconImageForBundleIdentifier:(NSString *)bid format:(int)fmt scale:(CGFloat)scale;
@@ -1086,9 +1061,20 @@ void wq_set_tab_busy(UIViewController *tabRoot, NSString *title, WQTabBusy state
     }
 }
 
+// NVD 3.0.0 build 2: while a scan runs, the Siri Wave *is* this header's
+// background and the BorderBeam is its border — the old progress bar is
+// removed for the duration (the wave itself is the progress display, the
+// status text sits on it in white with a shadow so it stays readable).
+// When the scan stops, the wave and beam leave the hierarchy entirely
+// (the animation never runs idle) and the header is plain again, exactly
+// as before. Without Metal/shaders the plain bar stays as the fallback.
 @implementation WQProgressHeaderView {
     UILabel *_label;
     UIProgressView *_bar;
+    UIStackView *_stack;
+    UIView *_waveView;   // Siri Wave background, only while scanning
+    UIView *_beamView;   // BorderBeam border of this header, only while scanning
+    BOOL _waveActive, _waveTried;
 }
 
 - (instancetype)initWithReuseIdentifier:(NSString *)reuseIdentifier
@@ -1100,29 +1086,81 @@ void wq_set_tab_busy(UIViewController *tabRoot, NSString *title, WQTabBusy state
         _label.textColor = UIColor.secondaryLabelColor;
         _label.numberOfLines = 0;
         _bar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-        UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_label, _bar]];
-        stack.axis = UILayoutConstraintAxisVertical;
-        stack.spacing = 8;
-        stack.translatesAutoresizingMaskIntoConstraints = NO;
-        [self.contentView addSubview:stack];
+        _stack = [[UIStackView alloc] initWithArrangedSubviews:@[_label, _bar]];
+        _stack.axis = UILayoutConstraintAxisVertical;
+        _stack.spacing = 8;
+        _stack.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.contentView addSubview:_stack];
         UILayoutGuide *m = self.contentView.layoutMarginsGuide;
-        NSLayoutConstraint *bottom = [stack.bottomAnchor constraintEqualToAnchor:m.bottomAnchor];
+        NSLayoutConstraint *bottom = [_stack.bottomAnchor constraintEqualToAnchor:m.bottomAnchor];
         bottom.priority = UILayoutPriorityDefaultHigh;
         [NSLayoutConstraint activateConstraints:@[
-            [stack.leadingAnchor constraintEqualToAnchor:m.leadingAnchor],
-            [stack.trailingAnchor constraintEqualToAnchor:m.trailingAnchor],
-            [stack.topAnchor constraintEqualToAnchor:m.topAnchor],
+            [_stack.leadingAnchor constraintEqualToAnchor:m.leadingAnchor],
+            [_stack.trailingAnchor constraintEqualToAnchor:m.trailingAnchor],
+            [_stack.topAnchor constraintEqualToAnchor:m.topAnchor],
             bottom,
         ]];
     }
     return self;
 }
 
+- (void)installWaveConstraints
+{
+    // The wave card hugs the stack (the label, once the bar hides) with a
+    // little padding, so it sizes itself and never covers anything else.
+    NSMutableArray<NSLayoutConstraint *> *c = [NSMutableArray new];
+    for (UIView *v in @[_waveView, _beamView]) {
+        if (!v) continue;
+        [c addObjectsFromArray:@[
+            [v.leadingAnchor constraintEqualToAnchor:_stack.leadingAnchor constant:-12],
+            [v.trailingAnchor constraintEqualToAnchor:_stack.trailingAnchor constant:12],
+            [v.topAnchor constraintEqualToAnchor:_stack.topAnchor constant:-6],
+            [v.bottomAnchor constraintEqualToAnchor:_stack.bottomAnchor constant:6],
+        ]];
+    }
+    [NSLayoutConstraint activateConstraints:c];
+}
+
+- (void)setWaveActive:(BOOL)active
+{
+    if (active == _waveActive) return;
+    if (active && !_waveTried) {
+        _waveTried = YES;
+        _waveView = nvd_siri_wave_view();
+        if (_waveView) {
+            _waveView.translatesAutoresizingMaskIntoConstraints = NO;
+            _waveView.layer.cornerRadius = 10;
+            _waveView.layer.masksToBounds = YES;
+            _waveView.alpha = 0.85;   // dim the wave slightly: white text stays readable
+            _beamView = nvd_beam_border_view(10);
+            if (_beamView) _beamView.translatesAutoresizingMaskIntoConstraints = NO;
+        }
+    }
+    if (active && !_waveView) return;   // no Metal: the plain bar stays
+    _waveActive = active;
+    if (active) {
+        [self.contentView insertSubview:_waveView atIndex:0];
+        if (_beamView) [self.contentView insertSubview:_beamView atIndex:1];
+        [self installWaveConstraints];
+    } else {
+        [_waveView removeFromSuperview];
+        [_beamView removeFromSuperview];
+    }
+    _label.textColor = active ? UIColor.whiteColor : UIColor.secondaryLabelColor;
+    _label.shadowColor = active ? [UIColor.blackColor colorWithAlphaComponent:0.7] : nil;
+    _label.shadowOffset = CGSizeMake(0, 1);
+}
+
 - (void)setText:(NSString *)text fraction:(float)fraction
 {
     _label.text = text;
-    _bar.hidden = fraction < 0;
-    if (fraction >= 0) [_bar setProgress:MIN(1.0f, fraction) animated:NO];
+    [self setWaveActive:(fraction >= 0)];
+    if (_waveActive) {
+        _bar.hidden = YES;   // replaced by the wave
+    } else {
+        _bar.hidden = fraction < 0;
+        if (fraction >= 0) [_bar setProgress:MIN(1.0f, fraction) animated:NO];
+    }
 }
 
 @end

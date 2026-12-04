@@ -1,11 +1,11 @@
-// NVDEffects.swift — NVD Files 3.0.0 build 1.
+// NVDEffects.swift — NVD Files 3.0.0 build 2.
 //
-// Siri animation strip for the scan screens: a glass card (vendored
-// LiquidGlassKit) holding the Siri Metal animation, with a plum BorderBeam
-// whose shape always matches the view it outlines. Build 14 put the strip
-// under the Prism home hero; 3.0.0 build 1 moved it to the scan screens
-// (Cache Cleaner + Apps table headers via wq_scan_header(), and the
-// full-scan window) — the home screen has no strip anymore.
+// Siri Wave as the *background* of a functional loading element, and a
+// BorderBeam border around that same element. Build 1 put a decorative
+// Siri strip (glass card + mode button) at the top of the scan screens;
+// build 2 removes it entirely. Rule: replace, never layer on top — the
+// wave replaces a loading element's old background and progress bar, the
+// beam is that element's border, nothing decorative is added.
 //
 // Sources (all vendored into Effects/, licenses kept there):
 // - SiriMetalView.swift + SiriShaders.metal: Siri iOS 27 animation, MIT,
@@ -16,22 +16,23 @@
 // - BorderBeam (Effects/BorderBeam*.swift + BorderBeam.metal): MIT,
 //   ismnoiet. iOS 17+ only; below 17 the views render plain.
 // The .metal files compile on macOS into the app's default.metallib
-// (see .github/workflows/appintents-metadata.yml); the strip is skipped
+// (see .github/workflows/appintents-metadata.yml); the views are skipped
 // at runtime when Metal or the shader functions are unavailable, so the
-// home screen stays intact on any device. Drawing only: no network,
-// no permissions, no data access.
+// scan screens keep their plain loading UI on any device. Drawing only:
+// no network, no permissions, no data access.
 
 import Metal
 import MetalKit
 import SwiftUI
 import UIKit
 
-/// The Siri strip as a plain UIView, so the ObjC scan screens can add it
-/// to their headers and stacks. The UIHostingController is retained here;
-/// its view fills the strip. Called from WQUI.m (wq_scan_header) and
-/// main.m (WQScanWindowController) through nvd_siri_strip_view().
-@objc final class NVDSiriStripView: UIView {
-    private var hosting: UIHostingController<NVDSiriStripContent>?
+/// The Siri Wave as a plain UIView background, so the ObjC scan screens
+/// can put it *behind* a loading element's labels. Wave only, no glass
+/// card, no mode button. The UIHostingController is retained here; its
+/// view fills this view. Callers insert it below the labels and remove
+/// it when the element stops loading, so the animation never runs idle.
+@objc final class NVDSiriWaveView: UIView {
+    private var hosting: UIHostingController<SiriMetalView>?
 
     /// True only when the device can run the shaders. Checked before the
     /// view is built, so SiriRenderer's fatalError paths are never hit.
@@ -39,15 +40,16 @@ import UIKit
         guard let device = MTLCreateSystemDefaultDevice() else { return false }
         guard let library = try? device.makeDefaultLibrary(bundle: .main) else { return false }
         return library.makeFunction(name: "siriWaveFragment") != nil
-            && library.makeFunction(name: "siriFluidDotsFragment") != nil
             && library.makeFunction(name: "borderBeam") != nil
     }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
-        let hosting = UIHostingController(rootView: NVDSiriStripContent())
+        isUserInteractionEnabled = false
+        let hosting = UIHostingController(rootView: SiriMetalView(mode: .wave))
         hosting.view.backgroundColor = .clear
+        hosting.view.isUserInteractionEnabled = false
         hosting.view.translatesAutoresizingMaskIntoConstraints = false
         addSubview(hosting.view)
         NSLayoutConstraint.activate([
@@ -55,7 +57,6 @@ import UIKit
             hosting.view.bottomAnchor.constraint(equalTo: bottomAnchor),
             hosting.view.leadingAnchor.constraint(equalTo: leadingAnchor),
             hosting.view.trailingAnchor.constraint(equalTo: trailingAnchor),
-            heightAnchor.constraint(equalToConstant: 72),
         ])
         self.hosting = hosting
     }
@@ -65,45 +66,49 @@ import UIKit
     }
 }
 
-/// C entry point for the ObjC home screen (see NVDEffects.h).
-@_cdecl("nvd_siri_strip_view")
-public func nvd_siri_strip_view() -> UIView? {
-    guard NVDSiriStripView.canRender else { return nil }
-    return NVDSiriStripView(frame: .zero)
+/// C entry point for the ObjC scan screens (see NVDEffects.h).
+@_cdecl("nvd_siri_wave_view")
+public func nvd_siri_wave_view() -> UIView? {
+    guard NVDSiriWaveView.canRender else { return nil }
+    return NVDSiriWaveView(frame: .zero)
 }
 
-private struct NVDSiriStripContent: View {
-    @State private var mode: SiriAnimationMode = .wave
+/// BorderBeam border only: a clear view whose only visible part is the
+/// animated beam along its outline (no surface, no content). ObjC puts
+/// it over a functional card as that card's border — never as a separate
+/// decorative card. The beam overlay draws nothing away from the edge,
+/// so the card's labels stay fully visible through it.
+@objc final class NVDBeamBorderView: UIView {
+    private var hosting: UIHostingController<AnyView>?
 
-    private static let plum = Color(red: 121 / 255, green: 26 / 255, blue: 60 / 255)
-
-    var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            // Glass card behind the animation; the 6pt rim shows around it.
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(.clear)
-                .glassSurface(.tinted(Self.plum), in: .roundedRectangle(cornerRadius: 22))
-            SiriMetalView(mode: mode)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .padding(6)
-            // Round mode button: a real circle, so its beam is .circle —
-            // never a square beam on a round button.
-            Button(action: { mode = mode == .wave ? .fluidDots : .wave }) {
-                Image(systemName: mode == .wave ? "waveform" : "circle.dotted")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 40, height: 40)
-                    .glassSurface(.tinted(Self.plum), in: .circle)
-                    .nvdBorderBeam(shape: .circle)
-            }
-            .buttonStyle(.plain)
-            .padding(12)
-            .accessibilityLabel(mode == .wave
-                ? "Chuyển sang hiệu ứng Fluid Dots"
-                : "Chuyển sang hiệu ứng Wave")
-        }
-        // The card's beam follows its real outline: rounded 22, the same
-        // radius as the glass card above.
-        .nvdBorderBeam(shape: .rounded(22))
+    init(radius: CGFloat) {
+        super.init(frame: .zero)
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        let content = Color.clear.nvdBorderBeam(shape: .rounded(radius))
+        let hosting = UIHostingController(rootView: AnyView(content))
+        hosting.view.backgroundColor = .clear
+        hosting.view.isUserInteractionEnabled = false
+        hosting.view.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(hosting.view)
+        NSLayoutConstraint.activate([
+            hosting.view.topAnchor.constraint(equalTo: topAnchor),
+            hosting.view.bottomAnchor.constraint(equalTo: bottomAnchor),
+            hosting.view.leadingAnchor.constraint(equalTo: leadingAnchor),
+            hosting.view.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+        self.hosting = hosting
     }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+/// C entry point for the ObjC scan screens (see NVDEffects.h).
+/// `radius` is the corner radius of the card this view borders.
+@_cdecl("nvd_beam_border_view")
+public func nvd_beam_border_view(_ radius: Double) -> UIView? {
+    guard NVDSiriWaveView.canRender else { return nil }
+    return NVDBeamBorderView(radius: CGFloat(radius))
 }

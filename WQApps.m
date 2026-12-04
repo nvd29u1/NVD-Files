@@ -871,9 +871,10 @@ static BOOL wq_dir_size_cancellable(NSString *dir, NSString *taskID, WQScanCance
     self.navigationItem.searchController = search;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.definesPresentationContext = YES;
-    // NVD 3.0.0 build 1: the scan screen carries the Siri strip in its
-    // table header (device strip on top, Siri strip below it).
-    self.tableView.tableHeaderView = wq_scan_header(self.view.bounds.size.width);
+    // NVD 3.0.0 build 2: no Siri strip in the table header — while a
+    // scan runs, the Siri Wave is the background of the progress header
+    // below (WQProgressHeaderView, WQUI.m), replacing its progress bar.
+    self.tableView.tableHeaderView = wq_device_header(self.view.bounds.size.width);
     self.tableView.sectionHeaderTopPadding = 0;   // the device header already leaves space
     self.refreshControl = [UIRefreshControl new];
     [self.refreshControl addTarget:self action:@selector(userRefresh) forControlEvents:UIControlEventValueChanged];

@@ -1,15 +1,15 @@
-# Tạo Metadata.appintents + default.metallib cho NVD Files 3.0.0 build 1
+# Tạo Metadata.appintents + default.metallib cho NVD Files 3.0.0 build 2
 # trên macOS rồi ký lại IPA.
 #
 # Vấn đề: bản build trên Linux có code Shortcuts (10 action) trong binary
 # nhưng thiếu thư mục Metadata.appintents nên các action không hiện trong
 # app Shortcuts. Công cụ appintentsmetadataprocessor chỉ có trên Xcode/macOS.
-# Build 1 của 3.0.0 giữ hiệu ứng Metal (Siri + BorderBeam): file .metal cũng không
+# Build 2 của 3.0.0 giữ hiệu ứng Metal (Siri + BorderBeam): file .metal cũng không
 # biên dịch được trên Linux, nên workflow này biên dịch chúng thành
 # default.metallib rồi mới ký lại.
 # Workflow chạy processor trên runner macOS, nhúng metadata + metallib vào
-# bản copy của IPA 3.0.0 build 1 (chưa ký, tải từ Release), ký lại ad-hoc
-# bằng zsign, đăng artifact. Build đã là 1 từ lúc build Linux nên KHÔNG
+# bản copy của IPA 3.0.0 build 2 (chưa ký, tải từ Release), ký lại ad-hoc
+# bằng zsign, đăng artifact. Build đã là 2 từ lúc build Linux nên KHÔNG
 # đổi build ở đây nữa.
 #
 # Chạy tay: Actions -> Shortcuts metadata (macOS) -> Run workflow.
@@ -27,7 +27,7 @@ jobs:
   appintents:
     runs-on: macos-26
     steps:
-      - name: Checkout source 3.0.0 build 1
+      - name: Checkout source 3.0.0 build 2
         uses: actions/checkout@v4
 
       - name: Show Xcode and SDK
@@ -40,13 +40,13 @@ jobs:
           xcrun --sdk iphoneos --find metal
           xcrun --sdk iphoneos --find metallib
 
-      - name: Download unsigned IPA 3.0.0 build 1 from Release
+      - name: Download unsigned IPA 3.0.0 build 2 from Release
         run: |
           set -euo pipefail
           curl -sL -o NVD-Files-v300.ipa https://github.com/nvd29u1/NVD-Files/releases/download/v3.0.0/NVD-Files-v300-VN.ipa
           ls -l NVD-Files-v300.ipa
-          test "$(stat -f%z NVD-Files-v300.ipa)" = "2377720"
-          echo "73115d8b89f1e8ae18db7882be80bae5fd0f521a877aca53b0666ee3608409f0  NVD-Files-v300.ipa" | shasum -a 256 -c -
+          test "$(stat -f%z NVD-Files-v300.ipa)" = "2376753"
+          echo "1401a45107f05b7d29ca6a5303c70af4d6abaf675cd27299d802b9d18e4737d5  NVD-Files-v300.ipa" | shasum -a 256 -c -
 
       - name: Unzip IPA
         run: |
@@ -57,7 +57,7 @@ jobs:
           test -d work/Payload/NVDFiles.app
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" work/Payload/NVDFiles.app/Info.plist
           test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" work/Payload/NVDFiles.app/Info.plist)" = "3.0.0"
-          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" work/Payload/NVDFiles.app/Info.plist)" = "1"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" work/Payload/NVDFiles.app/Info.plist)" = "2"
 
       - name: Compile Metal shaders (Siri + BorderBeam)
         run: |
@@ -144,9 +144,9 @@ jobs:
           set -euo pipefail
           rm -rf work/Payload/NVDFiles.app/_CodeSignature
           cd work
-          ditto -c -k --sequesterRsrc --keepParent Payload ../NVD-Files-v300-unsigned-b1.ipa
+          ditto -c -k --sequesterRsrc --keepParent Payload ../NVD-Files-v300-unsigned-b2.ipa
           cd ..
-          ./zsign-src/bin/zsign -a -z 9 -e entitlements.plist -o NVD-Files-v300-VN-pig-adhoc.ipa NVD-Files-v300-unsigned-b1.ipa
+          ./zsign-src/bin/zsign -a -z 9 -e entitlements.plist -o NVD-Files-v300-VN-pig-adhoc.ipa NVD-Files-v300-unsigned-b2.ipa
           ls -l NVD-Files-v300-VN-pig-adhoc.ipa
           shasum -a 256 NVD-Files-v300-VN-pig-adhoc.ipa
 
@@ -162,7 +162,7 @@ jobs:
           test -d verify/Payload/NVDFiles.app/_CodeSignature
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" verify/Payload/NVDFiles.app/Info.plist
           test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" verify/Payload/NVDFiles.app/Info.plist)" = "3.0.0"
-          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" verify/Payload/NVDFiles.app/Info.plist)" = "1"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" verify/Payload/NVDFiles.app/Info.plist)" = "2"
           codesign -dvvv verify/Payload/NVDFiles.app 2>&1 | tail -5
           codesign -d --entitlements :- verify/Payload/NVDFiles.app 2>/dev/null | grep -A2 application-groups
           unzip -l NVD-Files-v300-VN-pig-adhoc.ipa | grep -c "Metadata.appintents"
@@ -171,7 +171,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nvd-files-v30-b1
+          name: nvd-files-v30-b2
           path: |
             NVD-Files-v300-VN-pig-adhoc.ipa
             Metadata.appintents

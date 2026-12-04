@@ -7,6 +7,7 @@
 #import "WQCache.h"
 #import "WQDir.h"
 #import "WQUI.h"
+#import "NVDEffects.h"
 #import "WQScanTask.h"
 #import "WQScanJournal.h"
 #import "WQAccess.h"
@@ -457,13 +458,29 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
 @end
 
 // Summary card: reclaimable total, a bar for the selected share, status.
+// NVD 3.0.0 build 2: while scanning or cleaning, the Siri Wave *is* this
+// card's background (it replaces the old dark fill and the blue progress
+// bar) and the BorderBeam is the card's border. The caption, total and
+// status sit on the wave in white with a shadow so they stay readable.
+// When idle the wave and beam leave the hierarchy entirely (the animation
+// never runs idle) and the card is plain again, with the bar back to
+// showing the selected share. Without Metal/shaders the plain card and
+// bar stay as the fallback.
 @interface WQSummaryCell : UITableViewCell
 @property (nonatomic, strong) UILabel *captionLabel, *totalLabel, *statusLabel;
 @property (nonatomic, strong) UIProgressView *bar;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
+// Returns YES when the wave is showing (so the caller knows the bar
+// is replaced); NO when Metal is unavailable and the plain bar stays.
+- (BOOL)setWaveActive:(BOOL)active;
 @end
 
-@implementation WQSummaryCell
+@implementation WQSummaryCell {
+    UIStackView *_stack;
+    UIView *_waveView;   // Siri Wave background, only while busy
+    UIView *_beamView;   // BorderBeam border of this card, only while busy
+    BOOL _waveActive, _waveTried;
+}
 
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier
 {
@@ -487,21 +504,76 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
         UIStackView *captionRow = [[UIStackView alloc] initWithArrangedSubviews:@[_captionLabel, _spinner]];
         captionRow.spacing = 8;
         captionRow.alignment = UIStackViewAlignmentCenter;
-        UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[captionRow, _totalLabel, _bar, _statusLabel]];
-        stack.axis = UILayoutConstraintAxisVertical;
-        stack.spacing = 6;
-        [stack setCustomSpacing:10 afterView:_totalLabel];
-        stack.translatesAutoresizingMaskIntoConstraints = NO;
-        [self.contentView addSubview:stack];
+        _stack = [[UIStackView alloc] initWithArrangedSubviews:@[captionRow, _totalLabel, _bar, _statusLabel]];
+        _stack.axis = UILayoutConstraintAxisVertical;
+        _stack.spacing = 6;
+        [_stack setCustomSpacing:10 afterView:_totalLabel];
+        _stack.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.contentView addSubview:_stack];
         UILayoutGuide *m = self.contentView.layoutMarginsGuide;
         [NSLayoutConstraint activateConstraints:@[
-            [stack.leadingAnchor constraintEqualToAnchor:m.leadingAnchor],
-            [stack.trailingAnchor constraintEqualToAnchor:m.trailingAnchor],
-            [stack.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:14],
-            [stack.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-14],
+            [_stack.leadingAnchor constraintEqualToAnchor:m.leadingAnchor],
+            [_stack.trailingAnchor constraintEqualToAnchor:m.trailingAnchor],
+            [_stack.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:14],
+            [_stack.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-14],
         ]];
     }
     return self;
+}
+
+- (void)installWaveConstraints
+{
+    // The wave card hugs the stack with a little padding, so it sizes
+    // itself with the content and never covers anything else.
+    NSMutableArray<NSLayoutConstraint *> *c = [NSMutableArray new];
+    for (UIView *v in @[_waveView, _beamView]) {
+        if (!v) continue;
+        [c addObjectsFromArray:@[
+            [v.leadingAnchor constraintEqualToAnchor:_stack.leadingAnchor constant:-12],
+            [v.trailingAnchor constraintEqualToAnchor:_stack.trailingAnchor constant:12],
+            [v.topAnchor constraintEqualToAnchor:_stack.topAnchor constant:-8],
+            [v.bottomAnchor constraintEqualToAnchor:_stack.bottomAnchor constant:8],
+        ]];
+    }
+    [NSLayoutConstraint activateConstraints:c];
+}
+
+- (BOOL)setWaveActive:(BOOL)active
+{
+    if (active == _waveActive) return _waveActive;
+    if (active && !_waveTried) {
+        _waveTried = YES;
+        _waveView = nvd_siri_wave_view();
+        if (_waveView) {
+            _waveView.translatesAutoresizingMaskIntoConstraints = NO;
+            _waveView.layer.cornerRadius = 10;
+            _waveView.layer.masksToBounds = YES;
+            _waveView.alpha = 0.85;   // dim the wave slightly: white text stays readable
+            _beamView = nvd_beam_border_view(10);
+            if (_beamView) _beamView.translatesAutoresizingMaskIntoConstraints = NO;
+        }
+    }
+    if (active && !_waveView) return NO;   // no Metal: the plain card and bar stay
+    _waveActive = active;
+    if (active) {
+        [self.contentView insertSubview:_waveView atIndex:0];
+        if (_beamView) [self.contentView insertSubview:_beamView atIndex:1];
+        [self installWaveConstraints];
+    } else {
+        [_waveView removeFromSuperview];
+        [_beamView removeFromSuperview];
+    }
+    UIColor *text = active ? UIColor.whiteColor : UIColor.secondaryLabelColor;
+    UIColor *shadow = active ? [UIColor.blackColor colorWithAlphaComponent:0.7] : nil;
+    _captionLabel.textColor = text;
+    _statusLabel.textColor = text;
+    _totalLabel.textColor = active ? UIColor.whiteColor : UIColor.labelColor;
+    for (UILabel *label in @[_captionLabel, _totalLabel, _statusLabel]) {
+        label.shadowColor = shadow;
+        label.shadowOffset = CGSizeMake(0, 1);
+    }
+    _spinner.color = active ? UIColor.whiteColor : nil;
+    return _waveActive;
 }
 
 @end
@@ -625,9 +697,9 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
         wq_prism_install_background(self);
         self.tableView.backgroundColor = [UIColor clearColor];
     }
-    // NVD 3.0.0 build 1: the scan screen carries the Siri strip in its
-    // table header (device strip on top, Siri strip below it).
-    self.tableView.tableHeaderView = wq_scan_header(self.view.bounds.size.width);
+    // NVD 3.0.0 build 2: no Siri strip in the table header — the Siri
+    // Wave lives only as the background of the "Scanning" card below.
+    self.tableView.tableHeaderView = wq_device_header(self.view.bounds.size.width);
     UISearchController *search = [[UISearchController alloc] initWithSearchResultsController:nil];
     search.searchResultsUpdater = self;
     search.obscuresBackgroundDuringPresentation = NO;
@@ -1138,7 +1210,11 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
         // While the first scan runs, the total found so far counts up.
         cell.totalLabel.text = wq_size_text((_scanning && !_items.count) ? _scanBytes : total);
         cell.bar.progress = _scanning ? _scanProgress : total ? (float)((double)selected / (double)total) : 0;
-        cell.bar.hidden = NO;
+        // NVD 3.0.0 build 2: while busy the Siri Wave is the card's
+        // background and replaces the bar (when Metal is unavailable the
+        // wave stays off and the bar stays, as before); when idle the bar
+        // is back to showing the selected share.
+        cell.bar.hidden = [cell setWaveActive:busy];
         cell.statusLabel.text = _status ?: _result
             ?: WQLocalizedFormat(n == 1 ? @"%@ selected in %lu item" : @"%@ selected in %lu items",
                                  wq_size_text(selected), (unsigned long)n);

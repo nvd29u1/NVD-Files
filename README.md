@@ -98,7 +98,7 @@ Groups, Extension Data and Internal Daemons. Main features:
 - **Change file permissions** — in Get Info, toggle Read/Write/Execute for
   Owner, Group and Everyone, or type an octal value like `644` / `755`.
 - **Release notes in the app** — Settings → Release Notes, readable offline.
-- **Siri effect** — a Siri animation strip (Metal) at the top of the scan screens (Cache Cleaner, Apps, full-file scan), in a glass card with a plum glowing border; the round button switches between Wave and Fluid Dots.
+- **Siri effect** — while a scan runs, the Siri Wave animation (Metal) is the background of the loading element itself (the "Scanning" card in Cache Cleaner, the progress header in Apps, the loading card of the full-file scan window), replacing its old background and progress bar, with a plum BorderBeam as that element's border. No decorative Siri strip anywhere; the wave stops when the scan stops.
 - **Plist / Hex / SQLite editors**, ZIP, search inside folders, largest
   files, Get Info (with SHA-256), Favorites, Recently Deleted, media player,
   syntax highlighting, Wi-Fi Sharing, themes.

@@ -6205,9 +6205,9 @@ static void wq_apply_design(void);
     ]];
 
     [_contentStack addArrangedSubview:glass];
-    // NVD 3.0.0 build 1: the Siri strip left the home screen (it was only
-    // decoration here) — it now lives on the scan screens, see
-    // wq_scan_header() (WQUI.m) and WQScanWindowController below.
+    // NVD 3.0.0 build 2: no Siri strip anywhere — the Siri Wave only
+    // appears as the background of a loading element, see
+    // WQScanWindowController below (its loading card carries the Wave).
     [self updateHealthUI];
 }
 
@@ -7977,7 +7977,7 @@ static NSString *wq_count_text(int64_t n)
 @end
 
 @implementation WQScanWindowController {
-    UIProgressView *_bar;
+    UIView *_waveCard;   // loading card: Siri Wave background + Beam border
     UILabel *_status;
     CFAbsoluteTime _started;
 }
@@ -8000,12 +8000,57 @@ static NSString *wq_count_text(int64_t n)
     text.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     text.textColor = UIColor.secondaryLabelColor;
     text.text = WQLocalizedNullable(@"iOS doesn't let NVD Files list these folders directly, so it checks every file on this device once. This is only slow the first time: later scans only check new files.\n\nKeep NVD Files open. Switching to another app or locking the screen pauses the scan.");
-    _bar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    // NVD 3.0.0 build 2: the loading element is a card whose background
+    // *is* the Siri Wave (it replaces the old progress bar) and whose
+    // border is the BorderBeam; the percent status sits on the wave in
+    // white with a shadow so it stays readable. Without Metal/shaders
+    // the card is plain and the status keeps the default label color.
+    _waveCard = [UIView new];
+    _waveCard.translatesAutoresizingMaskIntoConstraints = NO;
+    _waveCard.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    UIView *wave = nvd_siri_wave_view();
+    if (wave) {
+        wave.translatesAutoresizingMaskIntoConstraints = NO;
+        wave.layer.cornerRadius = 12;
+        wave.layer.masksToBounds = YES;
+        wave.alpha = 0.85;   // dim the wave slightly: white text stays readable
+        [_waveCard addSubview:wave];
+        [NSLayoutConstraint activateConstraints:@[
+            [wave.topAnchor constraintEqualToAnchor:_waveCard.topAnchor],
+            [wave.bottomAnchor constraintEqualToAnchor:_waveCard.bottomAnchor],
+            [wave.leadingAnchor constraintEqualToAnchor:_waveCard.leadingAnchor],
+            [wave.trailingAnchor constraintEqualToAnchor:_waveCard.trailingAnchor],
+        ]];
+        UIView *beam = nvd_beam_border_view(12);
+        if (beam) {
+            beam.translatesAutoresizingMaskIntoConstraints = NO;
+            [_waveCard addSubview:beam];
+            [NSLayoutConstraint activateConstraints:@[
+                [beam.topAnchor constraintEqualToAnchor:_waveCard.topAnchor],
+                [beam.bottomAnchor constraintEqualToAnchor:_waveCard.bottomAnchor],
+                [beam.leadingAnchor constraintEqualToAnchor:_waveCard.leadingAnchor],
+                [beam.trailingAnchor constraintEqualToAnchor:_waveCard.trailingAnchor],
+            ]];
+        }
+    }
     _status = [UILabel new];
     _status.font = [UIFont monospacedDigitSystemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleBody].pointSize
                                                     weight:UIFontWeightRegular];
     _status.textAlignment = NSTextAlignmentCenter;
+    if (wave) {
+        _status.textColor = UIColor.whiteColor;
+        _status.shadowColor = [UIColor.blackColor colorWithAlphaComponent:0.7];
+        _status.shadowOffset = CGSizeMake(0, 1);
+    }
     _status.text = WQLocalizedNullable(@"Starting…");
+    [_waveCard addSubview:_status];
+    _status.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [_status.centerXAnchor constraintEqualToAnchor:_waveCard.centerXAnchor],
+        [_status.centerYAnchor constraintEqualToAnchor:_waveCard.centerYAnchor],
+        [_status.leadingAnchor constraintGreaterThanOrEqualToAnchor:_waveCard.leadingAnchor constant:12],
+        [_status.trailingAnchor constraintLessThanOrEqualToAnchor:_waveCard.trailingAnchor constant:-12],
+    ]];
     __weak typeof(self) weakSelf = self;   // the buttons are in this controller's view
     UIButton *hide = [UIButton buttonWithConfiguration:UIButtonConfiguration.borderedButtonConfiguration primaryAction:
         [UIAction actionWithTitle:WQLocalizedNullable(@"Hide") image:nil identifier:nil handler:^(UIAction *__unused a) {
@@ -8027,14 +8072,10 @@ static NSString *wq_count_text(int64_t n)
     note.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     note.textColor = UIColor.tertiaryLabelColor;
     note.text = WQLocalizedNullable(@"Hide keeps the scan running; the list fills in when it's done.");
-    // NVD 3.0.0 build 1: the full-scan window carries the Siri strip at
-    // the top of its stack (above the icon), same component as the other
-    // scan screens. The progress bar and status stay fully visible below.
-    NSMutableArray *stackViews = [NSMutableArray arrayWithArray:@[icon, title, text, _bar, _status, buttons, note]];
-    UIView *siriStrip = nvd_siri_strip_view();
-    if (siriStrip) [stackViews insertObject:siriStrip atIndex:0];
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:stackViews];
-    if (siriStrip) [siriStrip.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+    // NVD 3.0.0 build 2: no Siri strip on top — the loading card
+    // (_waveCard, wave background + Beam border, percent status on it)
+    // replaces the old progress bar in the stack.
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[icon, title, text, _waveCard, buttons, note]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.alignment = UIStackViewAlignmentCenter;
     stack.spacing = 16;
@@ -8045,7 +8086,8 @@ static NSString *wq_count_text(int64_t n)
         [stack.centerYAnchor constraintEqualToAnchor:g.centerYAnchor],
         [stack.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:24],
         [stack.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-24],
-        [_bar.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
+        [_waveCard.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
+        [_waveCard.heightAnchor constraintEqualToConstant:76],
         [buttons.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
         [text.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
         [note.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
@@ -8056,7 +8098,6 @@ static NSString *wq_count_text(int64_t n)
 {
     if (total <= 0) return;
     float fraction = (float)((double)done / (double)total);
-    [_bar setProgress:fraction animated:NO];
     double elapsed = CFAbsoluteTimeGetCurrent() - _started;
     NSString *left = @"";
     if (elapsed > 5 && done > 0 && done < total) {

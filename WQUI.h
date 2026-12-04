@@ -41,12 +41,6 @@ NSString *wq_app_version_line(void);
 // Height of the strip wq_device_header draws (16 pt of space follow it).
 extern const CGFloat kWQDeviceStripHeight;
 UIView *wq_device_header(CGFloat width);
-// NVD 3.0.0 build 1: table header for the scan screens (Cache Cleaner,
-// Apps): the device strip on top, the Siri animation strip below it.
-// Same strip as build 14 (Wave default, round button switches to Fluid
-// Dots, glass card + plum BorderBeam, skipped when Metal/shaders are
-// unavailable) — it just moved from the home screen to the scan screens.
-UIView *wq_scan_header(CGFloat width);
 // "iPhone 17 Pro Max (iPhone18,2) · iOS 27.0.1 (24A446)"
 NSString *wq_device_line(void);
 UIImage *_Nullable wq_app_icon(NSString *_Nullable bundleID);
