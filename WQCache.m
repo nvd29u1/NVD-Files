@@ -625,7 +625,9 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
         wq_prism_install_background(self);
         self.tableView.backgroundColor = [UIColor clearColor];
     }
-    self.tableView.tableHeaderView = wq_device_header(self.view.bounds.size.width);
+    // NVD 3.0.0 build 1: the scan screen carries the Siri strip in its
+    // table header (device strip on top, Siri strip below it).
+    self.tableView.tableHeaderView = wq_scan_header(self.view.bounds.size.width);
     UISearchController *search = [[UISearchController alloc] initWithSearchResultsController:nil];
     search.searchResultsUpdater = self;
     search.obscuresBackgroundDuringPresentation = NO;
@@ -1144,6 +1146,7 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
     }
     WQCleanerCell *cell = [tableView dequeueReusableCellWithIdentifier:@"item"]
         ?: [[WQCleanerCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"item"];
+    cell.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
     WQCacheItem *item = self.visibleItems[(NSUInteger)indexPath.row];
     cell.nameLabel.text = item.name;
     if (item.customRelative) {

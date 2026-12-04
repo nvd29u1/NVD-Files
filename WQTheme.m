@@ -441,6 +441,7 @@ typedef NS_ENUM(NSInteger, WQThemeSection) { WQThemeSectionThemes, WQThemeSectio
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    cell.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
     UIListContentConfiguration *c = [UIListContentConfiguration subtitleCellConfiguration];
     if (indexPath.section == WQThemeSectionThemes) {
         NSString *identifier = [self themeIDAtRow:indexPath.row];

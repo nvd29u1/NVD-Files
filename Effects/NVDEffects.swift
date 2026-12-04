@@ -1,8 +1,11 @@
-// NVDEffects.swift — NVD Files 2.1 build 14.
+// NVDEffects.swift — NVD Files 3.0.0 build 1.
 //
-// Siri animation strip for the Prism home screen: a glass card (vendored
+// Siri animation strip for the scan screens: a glass card (vendored
 // LiquidGlassKit) holding the Siri Metal animation, with a plum BorderBeam
-// whose shape always matches the view it outlines.
+// whose shape always matches the view it outlines. Build 14 put the strip
+// under the Prism home hero; 3.0.0 build 1 moved it to the scan screens
+// (Cache Cleaner + Apps table headers via wq_scan_header(), and the
+// full-scan window) — the home screen has no strip anymore.
 //
 // Sources (all vendored into Effects/, licenses kept there):
 // - SiriMetalView.swift + SiriShaders.metal: Siri iOS 27 animation, MIT,
@@ -23,9 +26,10 @@ import MetalKit
 import SwiftUI
 import UIKit
 
-/// The Siri strip as a plain UIView, so the ObjC home screen can add it
-/// to its stack. The UIHostingController is retained here; its view fills
-/// the strip. Called from main.m through nvd_siri_strip_view().
+/// The Siri strip as a plain UIView, so the ObjC scan screens can add it
+/// to their headers and stacks. The UIHostingController is retained here;
+/// its view fills the strip. Called from WQUI.m (wq_scan_header) and
+/// main.m (WQScanWindowController) through nvd_siri_strip_view().
 @objc final class NVDSiriStripView: UIView {
     private var hosting: UIHostingController<NVDSiriStripContent>?
 

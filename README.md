@@ -34,8 +34,8 @@ Group, Extension Data và Internal Daemons. Tính năng chính:
   sở hữu, Nhóm và Mọi người, hoặc nhập số bát phân như `644` / `755`.
 - **Ghi chú phát hành trong app** — Cài đặt → Ghi chú phát hành, đọc được khi
   không có mạng.
-- **Hiệu ứng Siri** — dải hoạt ảnh Siri (Metal) dưới khung chào ở màn chính,
-  trong thẻ kính với viền sáng màu mận; nút tròn đổi giữa Wave và Fluid Dots.
+- **Hiệu ứng Siri** — dải hoạt ảnh Siri (Metal) ở đầu các màn quét (Dọn bộ nhớ đệm, Ứng dụng, Quét toàn bộ tệp), trong thẻ kính với viền sáng màu mận; nút tròn đổi giữa Wave và Fluid Dots.
+- **Nền danh sách trong suốt** — nền các màn danh sách trong suốt để lộ nền gradient màu mận phía sau.
 - **Trình sửa Plist / Hex / SQLite**, nén ZIP, tìm trong thư mục, file lớn
   nhất, Get Info (kèm SHA-256), Mục yêu thích, Đã xoá gần đây, trình phát
   media, tô sáng cú pháp, chia sẻ qua Wi-Fi, giao diện theo chủ đề.
@@ -43,7 +43,7 @@ Group, Extension Data và Internal Daemons. Tính năng chính:
 ### Cài đặt
 
 1. Tải file `.ipa` ở mục [Releases](https://github.com/nvd29u1/NVD-Files/releases)
-   (bản mới nhất là 2.1).
+   (bản mới nhất là 3.0.0).
 2. Cài qua **SideStore** bằng chứng chỉ cá nhân của bạn. App cần App Group
    `group.com.NVD.st` (đã có trong entitlements đi kèm mã nguồn).
 3. **Không chạy trong LiveContainer** — app khách trong LiveContainer không có
@@ -98,9 +98,7 @@ Groups, Extension Data and Internal Daemons. Main features:
 - **Change file permissions** — in Get Info, toggle Read/Write/Execute for
   Owner, Group and Everyone, or type an octal value like `644` / `755`.
 - **Release notes in the app** — Settings → Release Notes, readable offline.
-- **Siri effect** — a Siri animation strip (Metal) under the hero on the home
-  screen, in a glass card with a plum glowing border; the round button
-  switches between Wave and Fluid Dots.
+- **Siri effect** — a Siri animation strip (Metal) at the top of the scan screens (Cache Cleaner, Apps, full-file scan), in a glass card with a plum glowing border; the round button switches between Wave and Fluid Dots.
 - **Plist / Hex / SQLite editors**, ZIP, search inside folders, largest
   files, Get Info (with SHA-256), Favorites, Recently Deleted, media player,
   syntax highlighting, Wi-Fi Sharing, themes.
@@ -108,7 +106,7 @@ Groups, Extension Data and Internal Daemons. Main features:
 ### Installation
 
 1. Download the `.ipa` from
-   [Releases](https://github.com/nvd29u1/NVD-Files/releases) (latest is 2.1).
+   [Releases](https://github.com/nvd29u1/NVD-Files/releases) (latest is 3.0.0).
 2. Install via **SideStore** with your own personal certificate. The app
    needs the App Group `group.com.NVD.st` (included in the entitlements
    shipped with the source).

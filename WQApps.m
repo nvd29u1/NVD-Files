@@ -871,7 +871,9 @@ static BOOL wq_dir_size_cancellable(NSString *dir, NSString *taskID, WQScanCance
     self.navigationItem.searchController = search;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.definesPresentationContext = YES;
-    self.tableView.tableHeaderView = wq_device_header(self.view.bounds.size.width);
+    // NVD 3.0.0 build 1: the scan screen carries the Siri strip in its
+    // table header (device strip on top, Siri strip below it).
+    self.tableView.tableHeaderView = wq_scan_header(self.view.bounds.size.width);
     self.tableView.sectionHeaderTopPadding = 0;   // the device header already leaves space
     self.refreshControl = [UIRefreshControl new];
     [self.refreshControl addTarget:self action:@selector(userRefresh) forControlEvents:UIControlEventValueChanged];
@@ -1327,6 +1329,7 @@ static void WQAppScanWatch(WQScanCancellation *cancellation, NSUInteger lastSeri
 {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"app"];
+    cell.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
     UIListContentConfiguration *c = cell.defaultContentConfiguration;
     if (_busy && !_apps.count) {
         c.text = WQLocalizedNullable(@"Scanning…");

@@ -1676,6 +1676,7 @@ static mode_t wq_permission_bit(NSInteger section, NSInteger row)
     WQItem *item = _matches[(NSUInteger)indexPath.row];
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"match"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"match"];
+    cell.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
     UIListContentConfiguration *content = [UIListContentConfiguration subtitleCellConfiguration];
     content.text = item.name;
     NSUInteger prefix = [_root hasSuffix:@"/"] ? _root.length : _root.length + 1;
@@ -4347,6 +4348,7 @@ static NSString *const kSystemGroupRoot = @"/private/var/containers/Shared/Syste
 {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"g"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"g"];
+    cell.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
     UIListContentConfiguration *c = cell.defaultContentConfiguration;
     c.text = [_names[(NSUInteger)indexPath.row] stringByReplacingOccurrencesOfString:@"systemgroup." withString:@""];
     c.image = [UIImage systemImageNamed:@"folder.fill"];
@@ -4719,6 +4721,7 @@ static NSString *wq_deleted_place(NSString *original)
 {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"d"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"d"];
+    cell.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
     UIListContentConfiguration *c = [UIListContentConfiguration subtitleCellConfiguration];
     cell.accessoryType = UITableViewCellAccessoryNone;
     if (!_items.count) {
@@ -4973,6 +4976,7 @@ static UIImage *wq_language_flag(NSString *code)
 {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"l"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"l"];
+    cell.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
     UIListContentConfiguration *c = [UIListContentConfiguration subtitleCellConfiguration];
     NSString *code = indexPath.section == 0 ? @"" : _codes[(NSUInteger)indexPath.row];
     c.text = wq_language_name(code);
@@ -5206,6 +5210,7 @@ static NSAttributedString *wq_release_notes_attributed(NSString *markdown)
 {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"n"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"n"];
+    cell.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
     NSString *version = _versions[(NSUInteger)indexPath.row];
     NSString *summary = _summaries[version];
     if (!summary) {
@@ -5356,6 +5361,7 @@ static UIMenu *wq_recent_menu(NSDictionary *entry)
     NSDictionary *entry = _recents[(NSUInteger)indexPath.row];
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"recent"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"recent"];
+    cell.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
     UIListContentConfiguration *content = [UIListContentConfiguration subtitleCellConfiguration];
     content.text = WQVerbatim(entry[@"title"]);
     content.secondaryText = WQVerbatim(wq_recent_subtitle(entry));
@@ -5480,6 +5486,7 @@ static UIBarButtonItem *wq_recent_bar_button(UIViewController *host)
     NSDictionary *favorite = _favorites[(NSUInteger)indexPath.row];
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"favorite"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"favorite"];
+    cell.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
     UIListContentConfiguration *content = [UIListContentConfiguration subtitleCellConfiguration];
     content.text = favorite[@"title"];
     content.secondaryText = favorite[@"path"];
@@ -6198,11 +6205,9 @@ static void wq_apply_design(void);
     ]];
 
     [_contentStack addArrangedSubview:glass];
-    // NVD 2.1 build 14: Siri animation strip (Metal) in a glass card
-    // with a plum border beam, under the hero. nvd_siri_strip_view()
-    // returns nil when Metal or the shader library is unavailable.
-    UIView *siriStrip = nvd_siri_strip_view();
-    if (siriStrip) [_contentStack addArrangedSubview:siriStrip];
+    // NVD 3.0.0 build 1: the Siri strip left the home screen (it was only
+    // decoration here) — it now lives on the scan screens, see
+    // wq_scan_header() (WQUI.m) and WQScanWindowController below.
     [self updateHealthUI];
 }
 
@@ -6872,6 +6877,7 @@ static NSString *const kWQTroubleshootingFooter =
 {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"prism-settings"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"prism-settings"];
+    cell.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
     cell.accessoryView = nil;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     UIListContentConfiguration *c = [UIListContentConfiguration subtitleCellConfiguration];
@@ -7733,6 +7739,7 @@ static NSString *const kWQTroubleshootingFooter =
 {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"h"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"h"];
+    cell.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
     UIListContentConfiguration *c = [UIListContentConfiguration subtitleCellConfiguration];
     cell.accessoryView = nil;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -8020,7 +8027,14 @@ static NSString *wq_count_text(int64_t n)
     note.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     note.textColor = UIColor.tertiaryLabelColor;
     note.text = WQLocalizedNullable(@"Hide keeps the scan running; the list fills in when it's done.");
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[icon, title, text, _bar, _status, buttons, note]];
+    // NVD 3.0.0 build 1: the full-scan window carries the Siri strip at
+    // the top of its stack (above the icon), same component as the other
+    // scan screens. The progress bar and status stay fully visible below.
+    NSMutableArray *stackViews = [NSMutableArray arrayWithArray:@[icon, title, text, _bar, _status, buttons, note]];
+    UIView *siriStrip = nvd_siri_strip_view();
+    if (siriStrip) [stackViews insertObject:siriStrip atIndex:0];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:stackViews];
+    if (siriStrip) [siriStrip.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
     stack.axis = UILayoutConstraintAxisVertical;
     stack.alignment = UIStackViewAlignmentCenter;
     stack.spacing = 16;

@@ -14,6 +14,7 @@
 #import <sys/sysctl.h>
 #import <sys/utsname.h>
 #import "WQCore.h"
+#import "NVDEffects.h"
 
 WQ_DEFINE_LOCK(wq_icon_notes_lock)
 
@@ -64,6 +65,31 @@ UIView *wq_device_header(CGFloat width)
     header.frame = CGRectMake(0, 0, width, kWQDeviceStripHeight);
     header.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [box addSubview:header];  // 16 pt of clear space below the strip
+    return box;
+}
+
+// NVD 3.0.0 build 1: table header for the scan screens (Cache Cleaner,
+// Apps). Device strip on top, Siri animation strip below it with the
+// table's 16 pt side margins — the strip never covers the scan total,
+// the progress bar or the app rows, which all live in the table below
+// this header. nvd_siri_strip_view() returns nil when Metal or the
+// shader library is unavailable; then the header is just the device
+// strip, same height as wq_device_header.
+UIView *wq_scan_header(CGFloat width)
+{
+    UIView *device = wq_device_header(width);
+    CGFloat deviceH = kWQDeviceStripHeight + 16;
+    UIView *siri = nvd_siri_strip_view();
+    CGFloat height = deviceH;
+    if (siri) height = deviceH + 8 + 72 + 16;
+    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, height)];
+    device.frame = CGRectMake(0, 0, width, deviceH);
+    [box addSubview:device];
+    if (siri) {
+        siri.frame = CGRectMake(16, deviceH + 8, width - 32, 72);
+        siri.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [box addSubview:siri];
+    }
     return box;
 }
 
