@@ -1,14 +1,14 @@
-# Tạo Metadata.appintents + default.metallib cho NVD Files 3.0.0 build 3
+# Tạo Metadata.appintents + default.metallib cho NVD Files 3.0.0 build 4
 # trên macOS rồi ký lại IPA.
 #
 # Vấn đề: bản build trên Linux có code Shortcuts (10 action) trong binary
 # nhưng thiếu thư mục Metadata.appintents nên các action không hiện trong
 # app Shortcuts. Công cụ appintentsmetadataprocessor chỉ có trên Xcode/macOS.
-# Build 3 của 3.0.0 giữ hiệu ứng Metal (Siri + BorderBeam): file .metal cũng không
+# Build 4 của 3.0.0 giữ hiệu ứng Metal (Siri + BorderBeam): file .metal cũng không
 # biên dịch được trên Linux, nên workflow này biên dịch chúng thành
 # default.metallib rồi mới ký lại.
 # Workflow chạy processor trên runner macOS, nhúng metadata + metallib vào
-# bản copy của IPA 3.0.0 build 3 (chưa ký, tải từ Release), ký lại ad-hoc
+# bản copy của IPA 3.0.0 build 4 (chưa ký, tải từ Release), ký lại ad-hoc
 # bằng zsign, đăng artifact. Build đã là 3 từ lúc build Linux nên KHÔNG
 # đổi build ở đây nữa.
 #
@@ -27,7 +27,7 @@ jobs:
   appintents:
     runs-on: macos-26
     steps:
-      - name: Checkout source 3.0.0 build 3
+      - name: Checkout source 3.0.0 build 4
         uses: actions/checkout@v4
 
       - name: Show Xcode and SDK
@@ -40,7 +40,7 @@ jobs:
           xcrun --sdk iphoneos --find metal
           xcrun --sdk iphoneos --find metallib
 
-      - name: Download unsigned IPA 3.0.0 build 3 from Release
+      - name: Download unsigned IPA 3.0.0 build 4 from Release
         run: |
           set -euo pipefail
           curl -sL -o NVD-Files-v300.ipa https://github.com/nvd29u1/NVD-Files/releases/download/v3.0.0/NVD-Files-v300-VN.ipa
@@ -144,9 +144,9 @@ jobs:
           set -euo pipefail
           rm -rf work/Payload/NVDFiles.app/_CodeSignature
           cd work
-          ditto -c -k --sequesterRsrc --keepParent Payload ../NVD-Files-v300-unsigned-b3.ipa
+          ditto -c -k --sequesterRsrc --keepParent Payload ../NVD-Files-v300-unsigned-b4.ipa
           cd ..
-          ./zsign-src/bin/zsign -a -z 9 -e entitlements.plist -o NVD-Files-v300-VN-pig-adhoc.ipa NVD-Files-v300-unsigned-b3.ipa
+          ./zsign-src/bin/zsign -a -z 9 -e entitlements.plist -o NVD-Files-v300-VN-pig-adhoc.ipa NVD-Files-v300-unsigned-b4.ipa
           ls -l NVD-Files-v300-VN-pig-adhoc.ipa
           shasum -a 256 NVD-Files-v300-VN-pig-adhoc.ipa
 
@@ -171,7 +171,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nvd-files-v30-b3
+          name: nvd-files-v30-b4
           path: |
             NVD-Files-v300-VN-pig-adhoc.ipa
             Metadata.appintents

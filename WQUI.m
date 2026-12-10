@@ -50,6 +50,13 @@ const CGFloat kWQDeviceStripHeight = 46;
 
 // A small centered strip with the WQ Files version and the device/iOS line,
 // for a table header.
+BOOL wq_tab_bar_covers_prompt(UIViewController *vc)
+{
+    return vc.tabBarController != nil &&
+           vc.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPad &&
+           vc.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassRegular;
+}
+
 UIView *wq_device_header(CGFloat width)
 {
     UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, kWQDeviceStripHeight + 16)];
@@ -565,7 +572,17 @@ void wq_reload_visible_rows(UITableView *tableView)
 {
     if (!tableView.window || tableView.isEditing) return;
     NSArray<NSIndexPath *> *rows = tableView.indexPathsForVisibleRows;
-    if (rows.count) [tableView reloadRowsAtIndexPaths:rows withRowAnimation:UITableViewRowAnimationNone];
+    if (!rows.count) return;
+    // Reloading rows throws when the list no longer has the rows the table
+    // last showed (a filter or rescan changed it meanwhile): reload it all.
+    id<UITableViewDataSource> source = tableView.dataSource;
+    NSInteger sections = [source respondsToSelector:@selector(numberOfSectionsInTableView:)]
+        ? [source numberOfSectionsInTableView:tableView] : 1;
+    BOOL same = sections == tableView.numberOfSections;
+    for (NSInteger s = 0; same && s < sections; s++)
+        same = [source tableView:tableView numberOfRowsInSection:s] == [tableView numberOfRowsInSection:s];
+    if (!same) { [tableView reloadData]; return; }
+    [tableView reloadRowsAtIndexPaths:rows withRowAnimation:UITableViewRowAnimationNone];
 }
 
 // Rounded app icon for a bundle id, cached. Falls back to the closest parent
