@@ -45,8 +45,8 @@ jobs:
           set -euo pipefail
           curl -sL -o NVD-Files-v300.ipa https://github.com/nvd29u1/NVD-Files/releases/download/v3.0.0/NVD-Files-v300-VN.ipa
           ls -l NVD-Files-v300.ipa
-          test "$(stat -f%z NVD-Files-v300.ipa)" = "2375854"
-          echo "2507f62277d8baa34e1c25102928345c3aecb466fc0a70de49454d2eae3cf010  NVD-Files-v300.ipa" | shasum -a 256 -c -
+          test "$(stat -f%z NVD-Files-v300.ipa)" = "2413357"
+          echo "a8ecbf5d2f00cb07b1a737bfddec7079f943a54860ffcbf7058b9651d17267f7  NVD-Files-v300.ipa" | shasum -a 256 -c -
 
       - name: Unzip IPA
         run: |
@@ -57,7 +57,7 @@ jobs:
           test -d work/Payload/NVDFiles.app
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" work/Payload/NVDFiles.app/Info.plist
           test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" work/Payload/NVDFiles.app/Info.plist)" = "3.0.0"
-          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" work/Payload/NVDFiles.app/Info.plist)" = "3"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" work/Payload/NVDFiles.app/Info.plist)" = "4"
 
       - name: Compile Metal shaders (Siri + BorderBeam)
         run: |
@@ -162,7 +162,7 @@ jobs:
           test -d verify/Payload/NVDFiles.app/_CodeSignature
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" verify/Payload/NVDFiles.app/Info.plist
           test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" verify/Payload/NVDFiles.app/Info.plist)" = "3.0.0"
-          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" verify/Payload/NVDFiles.app/Info.plist)" = "3"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" verify/Payload/NVDFiles.app/Info.plist)" = "4"
           codesign -dvvv verify/Payload/NVDFiles.app 2>&1 | tail -5
           codesign -d --entitlements :- verify/Payload/NVDFiles.app 2>/dev/null | grep -A2 application-groups
           unzip -l NVD-Files-v300-VN-pig-adhoc.ipa | grep -c "Metadata.appintents"
