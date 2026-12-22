@@ -1,6 +1,7 @@
 import SwiftUI
 
 /// Size presets for glass buttons.
+@available(iOS 26.0, *)
 public enum GlassButtonSize: String, Sendable, Hashable, CaseIterable {
     case compact
     case regular
@@ -47,6 +48,7 @@ public enum GlassButtonSize: String, Sendable, Hashable, CaseIterable {
 /// The pressed state is read from the button configuration, so taps,
 /// keyboard activation and accessibility actions behave like any other
 /// SwiftUI button. On the native rendering path the glass is interactive.
+@available(iOS 26.0, *)
 public struct LiquidGlassButtonStyle: ButtonStyle {
     /// The glass material, or `nil` to use the theme's material.
     public var material: GlassMaterial?
@@ -95,6 +97,7 @@ public struct LiquidGlassButtonStyle: ButtonStyle {
     }
 }
 
+@available(iOS 26.0, *)
 extension ButtonStyle where Self == LiquidGlassButtonStyle {
     /// A glass capsule button using the theme's material at regular size.
     public static var liquidGlass: LiquidGlassButtonStyle { LiquidGlassButtonStyle() }
@@ -115,6 +118,7 @@ extension ButtonStyle where Self == LiquidGlassButtonStyle {
 ///     share()
 /// }
 /// ```
+@available(iOS 26.0, *)
 public struct GlassButton: View {
     private let title: String
     private let systemImage: String?

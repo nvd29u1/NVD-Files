@@ -1,6 +1,7 @@
 import MetalKit
 import SwiftUI
 
+@available(iOS 26.0, *)
 enum SiriAnimationMode: String, CaseIterable, Identifiable {
     case wave
     case fluidDots
@@ -26,6 +27,7 @@ enum SiriAnimationMode: String, CaseIterable, Identifiable {
     }
 }
 
+@available(iOS 26.0, *)
 struct SiriMetalView: UIViewRepresentable {
     var mode: SiriAnimationMode
 
@@ -51,12 +53,14 @@ struct SiriMetalView: UIViewRepresentable {
     }
 }
 
+@available(iOS 26.0, *)
 private struct SiriShaderUniforms {
     var iResolution: SIMD2<Float>
     var iTime: Float
     var padding: Float = 0
 }
 
+@available(iOS 26.0, *)
 final class SiriRenderer: NSObject, MTKViewDelegate {
     let device: MTLDevice
 

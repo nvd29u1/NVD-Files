@@ -1,6 +1,6 @@
 //
 //  WQInspector.m
-//  WQ Files
+//  NVD Files
 //
 //  See WQInspector.h. Foundation and JavaScriptCore only, so the host tests
 //  run it on the Mac.
@@ -154,11 +154,45 @@ static BOOL wq_inspector_has_manifest(NSString *dir)
 // A folder name from the inspector's name: no path separators, no leading dot.
 static NSString *wq_inspector_folder_name(NSString *name)
 {
-    NSMutableString *clean = [[[name componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/:\\"]]
-                                componentsJoinedByString:@"-"] mutableCopy];
-    while ([clean hasPrefix:@"."]) [clean deleteCharactersInRange:NSMakeRange(0, 1)];
-    NSString *trimmed = [clean stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    return trimmed.length ? trimmed : @"Inspector";
+    NSString *clean = [[name componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/:\\"]]
+                       componentsJoinedByString:@"-"];
+    // Spaces and dots are trimmed together until neither leads, so " .Notes"
+    // can't become a hidden folder that the list skips.
+    NSCharacterSet *space = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    for (;;) {
+        NSString *next = [clean stringByTrimmingCharactersInSet:space];
+        while ([next hasPrefix:@"."]) next = [next substringFromIndex:1];
+        if ([next isEqualToString:clean]) break;
+        clean = next;
+    }
+    return clean.length ? clean : @"Inspector";
+}
+
+// The "name" in an installed folder's manifest, read even when the rest of
+// the inspector no longer loads, so a reinstall can still repair it.
+static NSString *wq_inspector_manifest_name(NSString *dir)
+{
+    NSData *data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"manifest.json"]];
+    id manifest = data.length && data.length <= 64 * 1024 ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    id name = [manifest isKindOfClass:NSDictionary.class] ? manifest[@"name"] : nil;
+    return [name isKindOfClass:NSString.class] ? name : nil;
+}
+
+// The folder for an inspector: its own folder when one with the same name is
+// installed (an update), otherwise a free folder, so two inspectors whose
+// names map to the same folder ("A/B" and "A:B") both stay installed.
+static NSString *wq_inspector_destination(NSString *folder, NSString *name, BOOL *update)
+{
+    NSString *base = wq_inspector_folder_name(name);
+    *update = NO;
+    for (NSUInteger n = 1; n < 1000; n++) {
+        NSString *candidate = [folder stringByAppendingPathComponent:
+                               n == 1 ? base : [NSString stringWithFormat:@"%@ %lu", base, (unsigned long)n]];
+        struct stat st;
+        if (lstat(candidate.fileSystemRepresentation, &st) != 0) return candidate;
+        if (S_ISDIR(st.st_mode) && [wq_inspector_manifest_name(candidate) isEqualToString:name]) { *update = YES; return candidate; }
+    }
+    return nil;
 }
 
 #ifdef WQ_INSPECTOR_TESTING
@@ -180,6 +214,8 @@ WQInspector *wq_inspector_install_zip(NSString *zipPath, NSString *folder, BOOL 
     }
     WQInspector *installed = nil;
     NSString *problem = nil;
+    BOOL keepStage = NO;
+    NSString *old = nil;
     @try {
         NSString *extractError = nil;
         if (!wq_zip_extract(zipPath, content, wq_archive_posix_io(), 32ull * 1024 * 1024, nil, nil, NULL, NULL, &extractError)) {
@@ -205,17 +241,17 @@ WQInspector *wq_inspector_install_zip(NSString *zipPath, NSString *folder, BOOL 
         NSString *loadError = nil;
         WQInspector *candidate = wq_inspector_load(root, &loadError);
         if (!candidate) { problem = loadError; return nil; }
-        NSString *destination = [folder stringByAppendingPathComponent:wq_inspector_folder_name(candidate.name)];
-        NSString *old = [stage stringByAppendingPathComponent:@"old"];
-        struct stat st;
-        BOOL hadOld = lstat(destination.fileSystemRepresentation, &st) == 0;
+        BOOL hadOld = NO;
+        NSString *destination = wq_inspector_destination(folder, candidate.name, &hadOld);
+        if (!destination) { problem = WQLocalized(@"The Inspectors folder can't be written."); return nil; }
+        old = [stage stringByAppendingPathComponent:@"old"];
         if (hadOld && rename(destination.fileSystemRepresentation, old.fileSystemRepresentation) != 0) {
             problem = WQLocalizedFormat(@"The installed inspector can't be replaced: %s", strerror(errno));
             return nil;
         }
         if (rename(root.fileSystemRepresentation, destination.fileSystemRepresentation) != 0) {
             problem = WQLocalizedFormat(@"The inspector can't be installed: %s", strerror(errno));
-            if (hadOld) rename(old.fileSystemRepresentation, destination.fileSystemRepresentation);
+            if (hadOld && rename(old.fileSystemRepresentation, destination.fileSystemRepresentation) != 0) keepStage = YES;
             return nil;
         }
         installed = wq_inspector_load(destination, &problem);
@@ -226,14 +262,21 @@ WQInspector *wq_inspector_install_zip(NSString *zipPath, NSString *folder, BOOL 
             // The new folder doesn't load after all: it goes back into the
             // stage (removed below) and the inspector from before returns.
             NSString *failed = [stage stringByAppendingPathComponent:@"failed"];
-            if (rename(destination.fileSystemRepresentation, failed.fileSystemRepresentation) == 0 && hadOld)
-                rename(old.fileSystemRepresentation, destination.fileSystemRepresentation);
+            if (rename(destination.fileSystemRepresentation, failed.fileSystemRepresentation) != 0) {
+                if (hadOld) keepStage = YES;
+            } else if (hadOld && rename(old.fileSystemRepresentation, destination.fileSystemRepresentation) != 0) {
+                keepStage = YES;
+            }
             return nil;
         }
         if (replaced) *replaced = hadOld;
         return installed;
     } @finally {
-        [fm removeItemAtPath:stage error:nil];
+        // When the inspector from before couldn't be put back, its copy in the
+        // stage is all that's left of it, so the stage stays (hidden) rather
+        // than being deleted along with the failed install.
+        if (keepStage) NSLog(@"inspector install: previous version kept at %@", old ?: stage);
+        else [fm removeItemAtPath:stage error:nil];
         if (!installed && error) *error = problem ?: @"?";
     }
 }
@@ -242,7 +285,7 @@ WQInspector *wq_inspector_install_zip(NSString *zipPath, NSString *folder, BOOL 
 
 // The execution time limit is JavaScriptCore API that isn't in the public
 // headers (JSContextRefPrivate.h); it has been exported for years. Without
-// it a script with an endless loop would block its queue until WQ Files quits.
+// it a script with an endless loop would block its queue until NVD Files quits.
 typedef bool (*WQShouldTerminate)(JSContextRef, void *);
 typedef void (*WQSetTimeLimit)(JSContextGroupRef, double, WQShouldTerminate, void *);
 static bool wq_inspector_terminate(JSContextRef ctx, void *context) { (void)ctx; (void)context; return true; }
@@ -264,7 +307,10 @@ static NSString *wq_inspector_value_text(JSValue *value)
     if (value.isBoolean) return value.toBool ? @"true" : @"false";
     if (value.isNumber) return value.toString;
     JSValue *json = [value.context[@"JSON"] invokeMethod:@"stringify" withArguments:@[value]];
-    return json.isString ? json.toString : value.toString;
+    // toJSON or toString can throw: the exception handler records it, and
+    // the value is never nil (it goes into arrays and log lines).
+    NSString *text = json.isString ? json.toString : value.toString;
+    return text ?: @"";
 }
 
 // Reading the result runs script code again (getters, toJSON), and each
@@ -317,6 +363,10 @@ static NSString *wq_inspector_check(JSValue *result, WQInspectorResult *out, CFA
             }
         }
         section.rows = rowList;
+        // A rows-only section left empty by the row cap is dropped, not an error.
+        if (!section.rows.count && !section.text && !section.title && rowsTotal >= WQInspectorMaxRows &&
+            rows.isArray && [rows[@"length"] toUInt32] > 0)
+            continue;
         if (!section.rows.count && !section.text && !section.title)
             return WQLocalizedFormat(@"Section %lu has no title, rows or text.", (unsigned long)i + 1);
         [list addObject:section];
@@ -327,9 +377,14 @@ static NSString *wq_inspector_check(JSValue *result, WQInspectorResult *out, CFA
 }
 
 // A property list as values JavaScript gets as plain JSON-like data.
-static id wq_inspector_plain(id value, NSUInteger depth)
+static id wq_inspector_plain(id value, NSUInteger depth, NSUInteger *budget, BOOL *deep)
 {
-    if (depth > 64) return NSNull.null;
+    // Shared objects in a binary plist are copied once per reference here:
+    // without a count, a file of a few hundred bytes exhausts memory before
+    // the script (and its time limit) even starts.
+    if (depth > 64) { *deep = YES; return NSNull.null; }
+    if (*budget == 0) return NSNull.null;
+    (*budget)--;
     if ([value isKindOfClass:NSString.class] || [value isKindOfClass:NSNumber.class]) return value;
     if ([value isKindOfClass:NSDate.class]) {
         static NSISO8601DateFormatter *formatter;
@@ -343,28 +398,51 @@ static id wq_inspector_plain(id value, NSUInteger depth)
     if ([value isKindOfClass:NSData.class]) return [(NSData *)value base64EncodedStringWithOptions:0];
     if ([value isKindOfClass:NSArray.class]) {
         NSMutableArray *out = [NSMutableArray new];
-        for (id v in value) [out addObject:wq_inspector_plain(v, depth + 1)];
+        for (id v in value) {
+            if (*budget == 0) break;
+            [out addObject:wq_inspector_plain(v, depth + 1, budget, deep)];
+        }
         return out;
     }
     if ([value isKindOfClass:NSDictionary.class]) {
         NSMutableDictionary *out = [NSMutableDictionary new];
-        [(NSDictionary *)value enumerateKeysAndObjectsUsingBlock:^(id key, id v, BOOL *__unused stop) {
-            out[[key description]] = wq_inspector_plain(v, depth + 1);
+        [(NSDictionary *)value enumerateKeysAndObjectsUsingBlock:^(id key, id v, BOOL *stop) {
+            if (*budget == 0) { *stop = YES; return; }
+            out[[key description]] = wq_inspector_plain(v, depth + 1, budget, deep);
         }];
         return out;
     }
     return [value description] ?: NSNull.null;   // e.g. keyed-archiver UIDs
 }
 
-static id wq_inspector_plist(NSData *bytes, BOOL truncated)
+// `cut`: values past the budget or deeper than 64 levels were left out
+// (null); the script is told with input.plistComplete.
+static id wq_inspector_plist(NSData *bytes, BOOL truncated, BOOL *cut)
 {
+    *cut = NO;
     if (truncated || bytes.length < 8) return nil;
     BOOL binary = memcmp(bytes.bytes, "bplist0", 7) == 0;
     NSData *head = [bytes subdataWithRange:NSMakeRange(0, MIN(bytes.length, (NSUInteger)1024))];
     NSString *headText = [[NSString alloc] initWithData:head encoding:NSUTF8StringEncoding] ?: @"";
     if (!binary && ![headText containsString:@"<plist"]) return nil;
     id plist = [NSPropertyListSerialization propertyListWithData:bytes options:NSPropertyListImmutable format:NULL error:nil];
-    return plist ? wq_inspector_plain(plist, 0) : nil;
+    NSUInteger budget = 500000;   // values handed to the script, at most
+    BOOL deep = NO;
+    id plain = plist ? wq_inspector_plain(plist, 0, &budget, &deep) : nil;
+    *cut = plain && (budget == 0 || deep);
+    return plain;
+}
+
+// At most `limit` + 1 bytes: a file over the limit is known as such without
+// reading all of it (a 2 GB "script" was read whole before the check).
+static NSData *wq_inspector_read_capped(NSString *path, NSUInteger limit)
+{
+    NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!handle) return nil;
+    NSData *data = nil;
+    @try { data = [handle readDataOfLength:limit + 1]; } @catch (NSException *__unused e) { data = nil; }
+    [handle closeFile];
+    return data;
 }
 
 // UTF-8 text of the bytes; a capped snapshot may end inside a character.
@@ -378,12 +456,20 @@ static NSString *wq_inspector_text(NSData *bytes, BOOL truncated)
 
 static void wq_inspector_release_bytes(void *bytes, void *context) { (void)bytes; CFRelease(context); }
 
+// What JavaScriptCore reports when the watchdog stops a script. Looking for
+// the word "terminated" alone took any error with that word in it (a
+// script's own "connection terminated by peer") for a timeout.
+static BOOL wq_inspector_was_terminated(NSString *exceptionText)
+{
+    return [exceptionText hasSuffix:@"JavaScript execution terminated."];
+}
+
 WQInspectorResult *wq_inspector_run(WQInspector *inspector, NSData *bytes, BOOL truncated,
                                     NSString *fileName, unsigned long long fileSize,
                                     NSTimeInterval timeLimit, NSArray<NSString *> **logOut, NSString **error)
 {
     if (logOut) *logOut = @[];
-    NSData *scriptData = [NSData dataWithContentsOfFile:inspector.scriptPath];
+    NSData *scriptData = wq_inspector_read_capped(inspector.scriptPath, WQInspectorMaxScriptBytes);
     NSString *script = scriptData.length <= WQInspectorMaxScriptBytes
         ? [[NSString alloc] initWithData:scriptData ?: [NSData data] encoding:NSUTF8StringEncoding] : nil;
     if (!script) {
@@ -392,7 +478,7 @@ WQInspectorResult *wq_inspector_run(WQInspector *inspector, NSData *bytes, BOOL 
     }
     id data = NSNull.null;
     if (inspector.dataPath) {
-        NSData *raw = [NSData dataWithContentsOfFile:inspector.dataPath];
+        NSData *raw = wq_inspector_read_capped(inspector.dataPath, WQInspectorMaxDataBytes);
         data = raw.length <= WQInspectorMaxDataBytes
             ? [NSJSONSerialization JSONObjectWithData:raw ?: [NSData data] options:NSJSONReadingFragmentsAllowed error:nil] : nil;
         if (!data) {
@@ -410,7 +496,7 @@ WQInspectorResult *wq_inspector_run(WQInspector *inspector, NSData *bytes, BOOL 
         // than run without the limit the user was promised.
         JSContextGroupRelease(group);
         NSLog(@"[wqfiles] inspector: JavaScriptCore has no execution time limit on this iOS; scripts are not run");
-        if (error) *error = @"Inspectors can't run on this iOS version: JavaScriptCore offers no way to stop a script.";
+        if (error) *error = WQLocalized(@"Inspectors can't run on this iOS version: JavaScriptCore offers no way to stop a script.");
         return nil;
     }
     setTimeLimit(group, timeLimit, wq_inspector_terminate, NULL);
@@ -428,14 +514,14 @@ WQInspectorResult *wq_inspector_run(WQInspector *inspector, NSData *bytes, BOOL 
         JSValue *line = exception[@"line"];
         NSString *text = exception.toString;
         if (text.length)
-            exceptionText = line.isNumber ? [NSString stringWithFormat:@"%@ (line %@)", text, line.toString] : text;
+            exceptionText = line.isNumber ? WQLocalizedFormat(@"%@ (line %@)", text, line.toString) : text;
     };
     NSMutableArray<NSString *> *log = [NSMutableArray new];
     context[@"console"] = @{};
     context[@"console"][@"log"] = ^{
         if (log.count >= WQInspectorMaxLogLines) return;
         NSMutableArray *parts = [NSMutableArray new];
-        for (JSValue *v in JSContext.currentArguments) [parts addObject:v.isString ? v.toString : wq_inspector_value_text(v)];
+        for (JSValue *v in JSContext.currentArguments) [parts addObject:(v.isString ? v.toString : wq_inspector_value_text(v)) ?: @""];
         BOOL unused = NO;
         [log addObject:wq_inspector_cap([parts componentsJoinedByString:@" "], &unused)];
     };
@@ -453,7 +539,9 @@ WQInspectorResult *wq_inspector_run(WQInspector *inspector, NSData *bytes, BOOL 
     input[@"truncated"] = @(truncated);
     input[@"bytes"] = array && !exception ? [JSValue valueWithJSValueRef:array inContext:context] : [JSValue valueWithNullInContext:context];
     input[@"text"] = wq_inspector_text(bytes, truncated) ?: (id)NSNull.null;
-    input[@"plist"] = wq_inspector_plist(bytes, truncated) ?: (id)NSNull.null;
+    BOOL plistCut = NO;
+    input[@"plist"] = wq_inspector_plist(bytes, truncated, &plistCut) ?: (id)NSNull.null;
+    input[@"plistComplete"] = @(!plistCut);
     JSValue *dataValue = [JSValue valueWithObject:data inContext:context];
 
     CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
@@ -466,7 +554,7 @@ WQInspectorResult *wq_inspector_run(WQInspector *inspector, NSData *bytes, BOOL 
     }
     if (logOut) *logOut = [log copy];
     if (exceptionText) {
-        if ([exceptionText containsString:@"terminated"])
+        if (wq_inspector_was_terminated(exceptionText))
             exceptionText = WQLocalizedFormat(@"The script took longer than %.0f seconds and was stopped.", timeLimit);
         if (error) *error = exceptionText;
         return nil;
@@ -477,9 +565,12 @@ WQInspectorResult *wq_inspector_run(WQInspector *inspector, NSData *bytes, BOOL 
     BOOL timedOut = NO;
     exceptionText = nil;
     NSString *problem = wq_inspector_check(result, out, started + 2 * timeLimit, &timedOut);
-    if (timedOut || [exceptionText containsString:@"terminated"])
+    if (timedOut || wq_inspector_was_terminated(exceptionText))
         problem = WQLocalizedFormat(@"The script took longer than %.0f seconds and was stopped.", timeLimit);
+    else if (!problem && exceptionText)
+        problem = exceptionText;   // a getter, toJSON or toString threw while the result was read
     if (problem) { if (error) *error = problem; return nil; }
     out.log = [log copy];
+    out.inputCut = plistCut;
     return out;
 }

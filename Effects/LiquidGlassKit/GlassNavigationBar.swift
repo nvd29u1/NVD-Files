@@ -12,6 +12,7 @@ import SwiftUI
 ///     Button("Add", systemImage: "plus") { add() }
 /// }
 /// ```
+@available(iOS 26.0, *)
 public struct GlassNavigationBar<Leading: View, Trailing: View>: View {
     private let title: String
     private let subtitle: String?
@@ -63,6 +64,7 @@ public struct GlassNavigationBar<Leading: View, Trailing: View>: View {
     }
 }
 
+@available(iOS 26.0, *)
 extension GlassNavigationBar where Leading == EmptyView, Trailing == EmptyView {
     /// A bar with only a title and optional subtitle.
     public init(title: String, subtitle: String? = nil, material: GlassMaterial? = nil) {
@@ -76,6 +78,7 @@ extension GlassNavigationBar where Leading == EmptyView, Trailing == EmptyView {
     }
 }
 
+@available(iOS 26.0, *)
 extension GlassNavigationBar where Trailing == EmptyView {
     /// A bar with a title and leading items.
     public init(

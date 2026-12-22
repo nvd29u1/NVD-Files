@@ -4,7 +4,7 @@
     "mangledTypeName": "7WQFiles18WQListFolderIntentV",
     "kind": "struct",
     "file": "WQShortcuts.swift",
-    "line": 35,
+    "line": 41,
     "conformances": [
       "AppIntents.AppIntent",
       "AppIntents.PersistentlyIdentifiable",
@@ -68,7 +68,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 42,
+        "line": 48,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -115,7 +115,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 36,
+        "line": 42,
         "valueKind": "RawLiteral",
         "value": "List Folder"
       },
@@ -126,7 +126,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 37,
+        "line": 43,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentDescription",
@@ -135,7 +135,7 @@
               "label": "",
               "type": "Foundation.LocalizedStringResource",
               "valueKind": "RawLiteral",
-              "value": "Gives the paths of everything in a folder, in any app's container."
+              "value": "Gives the paths of everything in a folder, in any app's container. Needs Allow Shortcuts to Read Files in NVD Files' settings."
             },
             {
               "label": "categoryName",
@@ -158,7 +158,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 39,
+        "line": 45,
         "valueKind": "RawLiteral",
         "value": "false"
       },
@@ -169,7 +169,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 42,
+        "line": 48,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -212,7 +212,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 41,
+            "line": 47,
             "arguments": [
               {
                 "label": "title",
@@ -237,7 +237,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 42,
+        "line": 48,
         "valueKind": "Runtime"
       },
       {
@@ -247,7 +247,7 @@
         "isStatic": "true",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 44,
+        "line": 50,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameterSummary<WQFiles.WQListFolderIntent>",
@@ -290,6 +290,14 @@
           ]
         }
       }
+    ],
+    "availabilityAttributes": [
+      {
+        "platform": "iOS",
+        "introducedVersion": "16.0",
+        "isUnavailable": false,
+        "isDeprecated": false
+      }
     ]
   },
   {
@@ -297,7 +305,7 @@
     "mangledTypeName": "7WQFiles15WQGetFileIntentV",
     "kind": "struct",
     "file": "WQShortcuts.swift",
-    "line": 53,
+    "line": 60,
     "conformances": [
       "AppIntents.AppIntent",
       "AppIntents.PersistentlyIdentifiable",
@@ -361,7 +369,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 60,
+        "line": 67,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -408,7 +416,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 54,
+        "line": 61,
         "valueKind": "RawLiteral",
         "value": "Get File"
       },
@@ -419,7 +427,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 55,
+        "line": 62,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentDescription",
@@ -428,7 +436,7 @@
               "label": "",
               "type": "Foundation.LocalizedStringResource",
               "valueKind": "RawLiteral",
-              "value": "Gives a file from any app's container to the next action."
+              "value": "Gives a file from any app's container to the next action. Needs Allow Shortcuts to Read Files in NVD Files' settings."
             },
             {
               "label": "categoryName",
@@ -451,7 +459,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 57,
+        "line": 64,
         "valueKind": "RawLiteral",
         "value": "false"
       },
@@ -462,7 +470,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 60,
+        "line": 67,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -505,7 +513,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 59,
+            "line": 66,
             "arguments": [
               {
                 "label": "title",
@@ -530,7 +538,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 60,
+        "line": 67,
         "valueKind": "Runtime"
       },
       {
@@ -540,7 +548,7 @@
         "isStatic": "true",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 62,
+        "line": 69,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameterSummary<WQFiles.WQGetFileIntent>",
@@ -583,6 +591,14 @@
           ]
         }
       }
+    ],
+    "availabilityAttributes": [
+      {
+        "platform": "iOS",
+        "introducedVersion": "16.0",
+        "isUnavailable": false,
+        "isDeprecated": false
+      }
     ]
   },
   {
@@ -590,7 +606,7 @@
     "mangledTypeName": "7WQFiles16WQSaveFileIntentV",
     "kind": "struct",
     "file": "WQShortcuts.swift",
-    "line": 72,
+    "line": 80,
     "conformances": [
       "AppIntents.AppIntent",
       "AppIntents.PersistentlyIdentifiable",
@@ -654,7 +670,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 80,
+        "line": 88,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<AppIntents.IntentFile>",
@@ -676,8 +692,8 @@
               "valueKind": "NilLiteral"
             },
             {
-              "label": "supportedContentTypes",
-              "type": "Swift.Array<UniformTypeIdentifiers.UTType>",
+              "label": "supportedTypeIdentifiers",
+              "type": "Swift.Array<Swift.String>",
               "valueKind": "Runtime"
             },
             {
@@ -700,7 +716,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 83,
+        "line": 91,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -747,7 +763,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 86,
+        "line": 94,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.Optional<Swift.String>>",
@@ -794,7 +810,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 89,
+        "line": 97,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.Bool>",
@@ -842,7 +858,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 73,
+        "line": 81,
         "valueKind": "RawLiteral",
         "value": "Save File"
       },
@@ -853,7 +869,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 74,
+        "line": 82,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentDescription",
@@ -885,7 +901,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 77,
+        "line": 85,
         "valueKind": "RawLiteral",
         "value": "false"
       },
@@ -896,7 +912,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 80,
+        "line": 88,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<AppIntents.IntentFile>",
@@ -918,8 +934,8 @@
               "valueKind": "NilLiteral"
             },
             {
-              "label": "supportedContentTypes",
-              "type": "Swift.Array<UniformTypeIdentifiers.UTType>",
+              "label": "supportedTypeIdentifiers",
+              "type": "Swift.Array<Swift.String>",
               "valueKind": "Runtime"
             },
             {
@@ -938,7 +954,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 79,
+            "line": 87,
             "arguments": [
               {
                 "label": "title",
@@ -957,7 +973,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 80,
+        "line": 88,
         "valueKind": "Runtime"
       },
       {
@@ -967,7 +983,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 83,
+        "line": 91,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -1010,7 +1026,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 82,
+            "line": 90,
             "arguments": [
               {
                 "label": "title",
@@ -1035,7 +1051,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 83,
+        "line": 91,
         "valueKind": "Runtime"
       },
       {
@@ -1045,7 +1061,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 86,
+        "line": 94,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.Optional<Swift.String>>",
@@ -1088,7 +1104,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 85,
+            "line": 93,
             "arguments": [
               {
                 "label": "title",
@@ -1113,7 +1129,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 86,
+        "line": 94,
         "valueKind": "Runtime"
       },
       {
@@ -1123,7 +1139,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 89,
+        "line": 97,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.Bool>",
@@ -1167,7 +1183,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 88,
+            "line": 96,
             "arguments": [
               {
                 "label": "title",
@@ -1198,7 +1214,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 89,
+        "line": 97,
         "valueKind": "Runtime"
       },
       {
@@ -1208,7 +1224,7 @@
         "isStatic": "true",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 91,
+        "line": 99,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameterSummary<WQFiles.WQSaveFileIntent>",
@@ -1310,6 +1326,14 @@
           ]
         }
       }
+    ],
+    "availabilityAttributes": [
+      {
+        "platform": "iOS",
+        "introducedVersion": "16.0",
+        "isUnavailable": false,
+        "isDeprecated": false
+      }
     ]
   },
   {
@@ -1317,7 +1341,7 @@
     "mangledTypeName": "7WQFiles12WQCopyIntentV",
     "kind": "struct",
     "file": "WQShortcuts.swift",
-    "line": 112,
+    "line": 121,
     "conformances": [
       "AppIntents.AppIntent",
       "AppIntents.PersistentlyIdentifiable",
@@ -1381,7 +1405,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 120,
+        "line": 129,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -1428,7 +1452,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 123,
+        "line": 132,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -1475,7 +1499,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 113,
+        "line": 122,
         "valueKind": "RawLiteral",
         "value": "Copy File or Folder"
       },
@@ -1486,7 +1510,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 114,
+        "line": 123,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentDescription",
@@ -1495,7 +1519,7 @@
               "label": "",
               "type": "Foundation.LocalizedStringResource",
               "valueKind": "RawLiteral",
-              "value": "Copies a file or folder into another folder, also between apps. A name that is taken is kept and the copy gets a number. Needs Allow Shortcuts to Change Files in NVD Files' settings."
+              "value": "Copies a file or folder into another folder, also between apps. A name that is taken is kept and the copy gets a number. Needs Allow Shortcuts to Read Files + Allow Shortcuts to Change Files in NVD Files' settings."
             },
             {
               "label": "categoryName",
@@ -1518,7 +1542,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 117,
+        "line": 126,
         "valueKind": "RawLiteral",
         "value": "false"
       },
@@ -1529,7 +1553,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 120,
+        "line": 129,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -1572,7 +1596,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 119,
+            "line": 128,
             "arguments": [
               {
                 "label": "title",
@@ -1597,7 +1621,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 120,
+        "line": 129,
         "valueKind": "Runtime"
       },
       {
@@ -1607,7 +1631,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 123,
+        "line": 132,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -1650,7 +1674,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 122,
+            "line": 131,
             "arguments": [
               {
                 "label": "title",
@@ -1675,7 +1699,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 123,
+        "line": 132,
         "valueKind": "Runtime"
       },
       {
@@ -1685,7 +1709,7 @@
         "isStatic": "true",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 125,
+        "line": 134,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameterSummary<WQFiles.WQCopyIntent>",
@@ -1745,6 +1769,14 @@
           ]
         }
       }
+    ],
+    "availabilityAttributes": [
+      {
+        "platform": "iOS",
+        "introducedVersion": "16.0",
+        "isUnavailable": false,
+        "isDeprecated": false
+      }
     ]
   },
   {
@@ -1752,7 +1784,7 @@
     "mangledTypeName": "7WQFiles12WQMoveIntentV",
     "kind": "struct",
     "file": "WQShortcuts.swift",
-    "line": 134,
+    "line": 144,
     "conformances": [
       "AppIntents.AppIntent",
       "AppIntents.PersistentlyIdentifiable",
@@ -1816,7 +1848,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 142,
+        "line": 152,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -1863,7 +1895,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 145,
+        "line": 155,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -1910,7 +1942,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 135,
+        "line": 145,
         "valueKind": "RawLiteral",
         "value": "Move File or Folder"
       },
@@ -1921,7 +1953,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 136,
+        "line": 146,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentDescription",
@@ -1930,7 +1962,7 @@
               "label": "",
               "type": "Foundation.LocalizedStringResource",
               "valueKind": "RawLiteral",
-              "value": "Moves a file or folder into another folder. Nothing is replaced: if the name is taken there, the move is refused. Needs Allow Shortcuts to Change Files in NVD Files' settings."
+              "value": "Moves a file or folder into another folder. Nothing is replaced: if the name is taken there, the move is refused. Needs Allow Shortcuts to Read Files + Allow Shortcuts to Change Files in NVD Files' settings."
             },
             {
               "label": "categoryName",
@@ -1953,7 +1985,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 139,
+        "line": 149,
         "valueKind": "RawLiteral",
         "value": "false"
       },
@@ -1964,7 +1996,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 142,
+        "line": 152,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -2007,7 +2039,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 141,
+            "line": 151,
             "arguments": [
               {
                 "label": "title",
@@ -2032,7 +2064,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 142,
+        "line": 152,
         "valueKind": "Runtime"
       },
       {
@@ -2042,7 +2074,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 145,
+        "line": 155,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -2085,7 +2117,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 144,
+            "line": 154,
             "arguments": [
               {
                 "label": "title",
@@ -2110,7 +2142,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 145,
+        "line": 155,
         "valueKind": "Runtime"
       },
       {
@@ -2120,7 +2152,7 @@
         "isStatic": "true",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 147,
+        "line": 157,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameterSummary<WQFiles.WQMoveIntent>",
@@ -2180,6 +2212,14 @@
           ]
         }
       }
+    ],
+    "availabilityAttributes": [
+      {
+        "platform": "iOS",
+        "introducedVersion": "16.0",
+        "isUnavailable": false,
+        "isDeprecated": false
+      }
     ]
   },
   {
@@ -2187,7 +2227,7 @@
     "mangledTypeName": "7WQFiles14WQRenameIntentV",
     "kind": "struct",
     "file": "WQShortcuts.swift",
-    "line": 156,
+    "line": 167,
     "conformances": [
       "AppIntents.AppIntent",
       "AppIntents.PersistentlyIdentifiable",
@@ -2251,7 +2291,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 164,
+        "line": 175,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -2298,7 +2338,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 167,
+        "line": 178,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -2344,7 +2384,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 157,
+        "line": 168,
         "valueKind": "RawLiteral",
         "value": "Rename File or Folder"
       },
@@ -2355,7 +2395,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 158,
+        "line": 169,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentDescription",
@@ -2387,7 +2427,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 161,
+        "line": 172,
         "valueKind": "RawLiteral",
         "value": "false"
       },
@@ -2398,7 +2438,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 164,
+        "line": 175,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -2441,7 +2481,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 163,
+            "line": 174,
             "arguments": [
               {
                 "label": "title",
@@ -2466,7 +2506,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 164,
+        "line": 175,
         "valueKind": "Runtime"
       },
       {
@@ -2476,7 +2516,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 167,
+        "line": 178,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -2518,7 +2558,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 166,
+            "line": 177,
             "arguments": [
               {
                 "label": "title",
@@ -2537,7 +2577,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 167,
+        "line": 178,
         "valueKind": "Runtime"
       },
       {
@@ -2547,7 +2587,7 @@
         "isStatic": "true",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 169,
+        "line": 180,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameterSummary<WQFiles.WQRenameIntent>",
@@ -2607,6 +2647,14 @@
           ]
         }
       }
+    ],
+    "availabilityAttributes": [
+      {
+        "platform": "iOS",
+        "introducedVersion": "16.0",
+        "isUnavailable": false,
+        "isDeprecated": false
+      }
     ]
   },
   {
@@ -2614,7 +2662,7 @@
     "mangledTypeName": "7WQFiles17WQNewFolderIntentV",
     "kind": "struct",
     "file": "WQShortcuts.swift",
-    "line": 178,
+    "line": 190,
     "conformances": [
       "AppIntents.AppIntent",
       "AppIntents.PersistentlyIdentifiable",
@@ -2678,7 +2726,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 186,
+        "line": 198,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -2724,7 +2772,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 189,
+        "line": 201,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -2771,7 +2819,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 179,
+        "line": 191,
         "valueKind": "RawLiteral",
         "value": "New Folder"
       },
@@ -2782,7 +2830,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 180,
+        "line": 192,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentDescription",
@@ -2814,7 +2862,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 183,
+        "line": 195,
         "valueKind": "RawLiteral",
         "value": "false"
       },
@@ -2825,7 +2873,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 186,
+        "line": 198,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -2867,7 +2915,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 185,
+            "line": 197,
             "arguments": [
               {
                 "label": "title",
@@ -2886,7 +2934,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 186,
+        "line": 198,
         "valueKind": "Runtime"
       },
       {
@@ -2896,7 +2944,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 189,
+        "line": 201,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -2939,7 +2987,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 188,
+            "line": 200,
             "arguments": [
               {
                 "label": "title",
@@ -2964,7 +3012,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 189,
+        "line": 201,
         "valueKind": "Runtime"
       },
       {
@@ -2974,7 +3022,7 @@
         "isStatic": "true",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 191,
+        "line": 203,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameterSummary<WQFiles.WQNewFolderIntent>",
@@ -3034,6 +3082,14 @@
           ]
         }
       }
+    ],
+    "availabilityAttributes": [
+      {
+        "platform": "iOS",
+        "introducedVersion": "16.0",
+        "isUnavailable": false,
+        "isDeprecated": false
+      }
     ]
   },
   {
@@ -3041,7 +3097,7 @@
     "mangledTypeName": "7WQFiles14WQDeleteIntentV",
     "kind": "struct",
     "file": "WQShortcuts.swift",
-    "line": 200,
+    "line": 213,
     "conformances": [
       "AppIntents.AppIntent",
       "AppIntents.PersistentlyIdentifiable",
@@ -3099,7 +3155,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 208,
+        "line": 221,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -3146,7 +3202,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 201,
+        "line": 214,
         "valueKind": "RawLiteral",
         "value": "Delete File or Folder"
       },
@@ -3157,7 +3213,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 202,
+        "line": 215,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentDescription",
@@ -3189,7 +3245,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 205,
+        "line": 218,
         "valueKind": "RawLiteral",
         "value": "false"
       },
@@ -3200,7 +3256,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 208,
+        "line": 221,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -3243,7 +3299,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 207,
+            "line": 220,
             "arguments": [
               {
                 "label": "title",
@@ -3268,7 +3324,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 208,
+        "line": 221,
         "valueKind": "Runtime"
       },
       {
@@ -3278,7 +3334,7 @@
         "isStatic": "true",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 210,
+        "line": 223,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameterSummary<WQFiles.WQDeleteIntent>",
@@ -3321,6 +3377,14 @@
           ]
         }
       }
+    ],
+    "availabilityAttributes": [
+      {
+        "platform": "iOS",
+        "introducedVersion": "16.0",
+        "isUnavailable": false,
+        "isDeprecated": false
+      }
     ]
   },
   {
@@ -3328,7 +3392,7 @@
     "mangledTypeName": "7WQFiles19WQCleanCachesIntentV",
     "kind": "struct",
     "file": "WQShortcuts.swift",
-    "line": 219,
+    "line": 233,
     "conformances": [
       "AppIntents.AppIntent",
       "AppIntents.PersistentlyIdentifiable",
@@ -3392,7 +3456,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 227,
+        "line": 241,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -3439,7 +3503,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 220,
+        "line": 234,
         "valueKind": "RawLiteral",
         "value": "Clean App Caches"
       },
@@ -3450,7 +3514,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 221,
+        "line": 235,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentDescription",
@@ -3482,7 +3546,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 224,
+        "line": 238,
         "valueKind": "RawLiteral",
         "value": "false"
       },
@@ -3493,7 +3557,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 227,
+        "line": 241,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -3536,7 +3600,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 226,
+            "line": 240,
             "arguments": [
               {
                 "label": "title",
@@ -3561,7 +3625,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 227,
+        "line": 241,
         "valueKind": "Runtime"
       },
       {
@@ -3571,7 +3635,7 @@
         "isStatic": "true",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 229,
+        "line": 243,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameterSummary<WQFiles.WQCleanCachesIntent>",
@@ -3614,6 +3678,171 @@
           ]
         }
       }
+    ],
+    "availabilityAttributes": [
+      {
+        "platform": "iOS",
+        "introducedVersion": "16.0",
+        "isUnavailable": false,
+        "isDeprecated": false
+      }
+    ]
+  },
+  {
+    "typeName": "WQFiles.WQCleanAllCachesIntent",
+    "mangledTypeName": "7WQFiles22WQCleanAllCachesIntentV",
+    "kind": "struct",
+    "file": "WQShortcuts.swift",
+    "line": 253,
+    "conformances": [
+      "AppIntents.AppIntent",
+      "AppIntents.PersistentlyIdentifiable",
+      "AppIntents._SupportsAppDependencies",
+      "Swift.Sendable",
+      "Swift.SendableMetatype",
+      "Swift.BitwiseCopyable"
+    ],
+    "allConformances": [
+      {
+        "protocolName": "AppIntents.AppIntent",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "AppIntents.PersistentlyIdentifiable",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "AppIntents._SupportsAppDependencies",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "Swift.Sendable",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "Swift.SendableMetatype",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "Swift.BitwiseCopyable",
+        "conformanceDefiningModule": "WQFiles"
+      }
+    ],
+    "associatedTypeAliases": [
+      {
+        "typeAliasName": "PerformResult",
+        "substitutedTypeName": "some AppIntents.ReturnsValue<Swift.Int>",
+        "substitutedMangledTypeName": "7WQFiles22WQCleanAllCachesIntentV7performQryYaKFQOy_Qo_",
+        "opaqueTypeProtocolRequirements": [
+          "AppIntents.ReturnsValue"
+        ],
+        "opaqueTypeSameTypeRequirements": [
+          {
+            "typeAliasName": "AppIntents.IntentResult.Value",
+            "substitutedTypeName": "Swift.Int",
+            "substitutedMangledTypeName": "Si"
+          }
+        ]
+      },
+      {
+        "typeAliasName": "SummaryContent",
+        "substitutedTypeName": "some AppIntents.ParameterSummary",
+        "substitutedMangledTypeName": "7WQFiles22WQCleanAllCachesIntentV16parameterSummaryQrvpZQOy_Qo_",
+        "opaqueTypeProtocolRequirements": [
+          "AppIntents.ParameterSummary"
+        ],
+        "opaqueTypeSameTypeRequirements": []
+      }
+    ],
+    "properties": [
+      {
+        "label": "title",
+        "type": "Foundation.LocalizedStringResource",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "false",
+        "file": "WQShortcuts.swift",
+        "line": 254,
+        "valueKind": "RawLiteral",
+        "value": "Clean All App Caches"
+      },
+      {
+        "label": "description",
+        "type": "AppIntents.IntentDescription",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "false",
+        "file": "WQShortcuts.swift",
+        "line": 255,
+        "valueKind": "InitCall",
+        "value": {
+          "type": "AppIntents.IntentDescription",
+          "arguments": [
+            {
+              "label": "",
+              "type": "Foundation.LocalizedStringResource",
+              "valueKind": "RawLiteral",
+              "value": "Clears Library/Caches and tmp of every app and app extension, like the Cache Cleaner, and gives the number of bytes freed. Apps that can't be cleaned are left out (see the Log in NVD Files). Needs Allow Shortcuts to Change Files and Allow Deleting in NVD Files."
+            },
+            {
+              "label": "categoryName",
+              "type": "Swift.Optional<Foundation.LocalizedStringResource>",
+              "valueKind": "RawLiteral",
+              "value": "Apps"
+            },
+            {
+              "label": "searchKeywords",
+              "type": "Swift.Array<Foundation.LocalizedStringResource>",
+              "valueKind": "Runtime"
+            }
+          ]
+        }
+      },
+      {
+        "label": "openAppWhenRun",
+        "type": "Swift.Bool",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "false",
+        "file": "WQShortcuts.swift",
+        "line": 258,
+        "valueKind": "RawLiteral",
+        "value": "false"
+      },
+      {
+        "label": "parameterSummary",
+        "type": "some AppIntents.ParameterSummary",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "true",
+        "file": "WQShortcuts.swift",
+        "line": 260,
+        "valueKind": "InitCall",
+        "value": {
+          "type": "AppIntents.IntentParameterSummary<WQFiles.WQCleanAllCachesIntent>",
+          "arguments": [
+            {
+              "label": "",
+              "type": "AppIntents.ParameterSummaryString<WQFiles.WQCleanAllCachesIntent>",
+              "valueKind": "RawLiteral",
+              "value": "Clean the caches of all apps"
+            },
+            {
+              "label": "table",
+              "type": "Swift.Optional<Swift.String>",
+              "valueKind": "NilLiteral"
+            }
+          ]
+        }
+      }
+    ],
+    "availabilityAttributes": [
+      {
+        "platform": "iOS",
+        "introducedVersion": "16.0",
+        "isUnavailable": false,
+        "isDeprecated": false
+      }
     ]
   },
   {
@@ -3621,7 +3850,7 @@
     "mangledTypeName": "7WQFiles17WQBackUpAppIntentV",
     "kind": "struct",
     "file": "WQShortcuts.swift",
-    "line": 238,
+    "line": 269,
     "conformances": [
       "AppIntents.AppIntent",
       "AppIntents.PersistentlyIdentifiable",
@@ -3685,7 +3914,7 @@
         "isStatic": "false",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 246,
+        "line": 277,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -3732,7 +3961,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 239,
+        "line": 270,
         "valueKind": "RawLiteral",
         "value": "Back Up App Data"
       },
@@ -3743,7 +3972,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 240,
+        "line": 271,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentDescription",
@@ -3752,7 +3981,7 @@
               "label": "",
               "type": "Foundation.LocalizedStringResource",
               "valueKind": "RawLiteral",
-              "value": "Backs up an app's Documents and Library like Apps → Back Up, and gives the backup's folder. Restoring stays in NVD Files. Needs Allow Shortcuts to Change Files in NVD Files' settings."
+              "value": "Backs up an app's Documents and Library like Apps → Back Up, and gives the backup's folder. Needs Allow Shortcuts to Read Files + Allow Shortcuts to Change Files in NVD Files' settings."
             },
             {
               "label": "categoryName",
@@ -3775,7 +4004,7 @@
         "isStatic": "true",
         "isComputed": "false",
         "file": "WQShortcuts.swift",
-        "line": 243,
+        "line": 274,
         "valueKind": "RawLiteral",
         "value": "false"
       },
@@ -3786,7 +4015,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 246,
+        "line": 277,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameter<Swift.String>",
@@ -3829,7 +4058,7 @@
           {
             "type": "AppIntents.IntentParameter",
             "file": "WQShortcuts.swift",
-            "line": 245,
+            "line": 276,
             "arguments": [
               {
                 "label": "title",
@@ -3854,7 +4083,7 @@
         "isStatic": "false",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 246,
+        "line": 277,
         "valueKind": "Runtime"
       },
       {
@@ -3864,7 +4093,7 @@
         "isStatic": "true",
         "isComputed": "true",
         "file": "WQShortcuts.swift",
-        "line": 248,
+        "line": 279,
         "valueKind": "InitCall",
         "value": {
           "type": "AppIntents.IntentParameterSummary<WQFiles.WQBackUpAppIntent>",
@@ -3906,6 +4135,917 @@
             }
           ]
         }
+      }
+    ],
+    "availabilityAttributes": [
+      {
+        "platform": "iOS",
+        "introducedVersion": "16.0",
+        "isUnavailable": false,
+        "isDeprecated": false
+      }
+    ]
+  },
+  {
+    "typeName": "WQFiles.WQBackUpAppGroupIntent",
+    "mangledTypeName": "7WQFiles22WQBackUpAppGroupIntentV",
+    "kind": "struct",
+    "file": "WQShortcuts.swift",
+    "line": 289,
+    "conformances": [
+      "AppIntents.AppIntent",
+      "AppIntents.PersistentlyIdentifiable",
+      "AppIntents._SupportsAppDependencies",
+      "Swift.Sendable",
+      "Swift.SendableMetatype"
+    ],
+    "allConformances": [
+      {
+        "protocolName": "AppIntents.AppIntent",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "AppIntents.PersistentlyIdentifiable",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "AppIntents._SupportsAppDependencies",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "Swift.Sendable",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "Swift.SendableMetatype",
+        "conformanceDefiningModule": "WQFiles"
+      }
+    ],
+    "associatedTypeAliases": [
+      {
+        "typeAliasName": "PerformResult",
+        "substitutedTypeName": "some AppIntents.ReturnsValue<Swift.String>",
+        "substitutedMangledTypeName": "7WQFiles22WQBackUpAppGroupIntentV7performQryYaKFQOy_Qo_",
+        "opaqueTypeProtocolRequirements": [
+          "AppIntents.ReturnsValue"
+        ],
+        "opaqueTypeSameTypeRequirements": [
+          {
+            "typeAliasName": "AppIntents.IntentResult.Value",
+            "substitutedTypeName": "Swift.String",
+            "substitutedMangledTypeName": "SS"
+          }
+        ]
+      },
+      {
+        "typeAliasName": "SummaryContent",
+        "substitutedTypeName": "some AppIntents.ParameterSummary",
+        "substitutedMangledTypeName": "7WQFiles22WQBackUpAppGroupIntentV16parameterSummaryQrvpZQOy_Qo_",
+        "opaqueTypeProtocolRequirements": [
+          "AppIntents.ParameterSummary"
+        ],
+        "opaqueTypeSameTypeRequirements": []
+      }
+    ],
+    "properties": [
+      {
+        "label": "_groupID",
+        "type": "AppIntents.IntentParameter<Swift.String>",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "false",
+        "isComputed": "false",
+        "file": "WQShortcuts.swift",
+        "line": 297,
+        "valueKind": "InitCall",
+        "value": {
+          "type": "AppIntents.IntentParameter<Swift.String>",
+          "arguments": [
+            {
+              "label": "title",
+              "type": "Foundation.LocalizedStringResource",
+              "valueKind": "RawLiteral",
+              "value": "App Group"
+            },
+            {
+              "label": "description",
+              "type": "Swift.Optional<Foundation.LocalizedStringResource>",
+              "valueKind": "RawLiteral",
+              "value": "The group's identifier, for example group.com.example.app."
+            },
+            {
+              "label": "default",
+              "type": "Swift.Optional<Swift.String>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "inputOptions",
+              "type": "Swift.Optional<Swift.String.IntentInputOptions>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "requestValueDialog",
+              "type": "Swift.Optional<AppIntents.IntentDialog>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "inputConnectionBehavior",
+              "type": "AppIntents.InputConnectionBehavior",
+              "valueKind": "Runtime"
+            }
+          ]
+        }
+      },
+      {
+        "label": "title",
+        "type": "Foundation.LocalizedStringResource",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "false",
+        "file": "WQShortcuts.swift",
+        "line": 290,
+        "valueKind": "RawLiteral",
+        "value": "Back Up App Group"
+      },
+      {
+        "label": "description",
+        "type": "AppIntents.IntentDescription",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "false",
+        "file": "WQShortcuts.swift",
+        "line": 291,
+        "valueKind": "InitCall",
+        "value": {
+          "type": "AppIntents.IntentDescription",
+          "arguments": [
+            {
+              "label": "",
+              "type": "Foundation.LocalizedStringResource",
+              "valueKind": "RawLiteral",
+              "value": "Backs up an App Group's folder like Apps → App Groups… → Back Up Data, and gives the backup's folder. Some apps keep most of their data in a group. Needs Allow Shortcuts to Read Files + Allow Shortcuts to Change Files in NVD Files' settings."
+            },
+            {
+              "label": "categoryName",
+              "type": "Swift.Optional<Foundation.LocalizedStringResource>",
+              "valueKind": "RawLiteral",
+              "value": "Apps"
+            },
+            {
+              "label": "searchKeywords",
+              "type": "Swift.Array<Foundation.LocalizedStringResource>",
+              "valueKind": "Runtime"
+            }
+          ]
+        }
+      },
+      {
+        "label": "openAppWhenRun",
+        "type": "Swift.Bool",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "false",
+        "file": "WQShortcuts.swift",
+        "line": 294,
+        "valueKind": "RawLiteral",
+        "value": "false"
+      },
+      {
+        "label": "groupID",
+        "type": "Swift.String",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "false",
+        "isComputed": "true",
+        "file": "WQShortcuts.swift",
+        "line": 297,
+        "valueKind": "InitCall",
+        "value": {
+          "type": "AppIntents.IntentParameter<Swift.String>",
+          "arguments": [
+            {
+              "label": "title",
+              "type": "Foundation.LocalizedStringResource",
+              "valueKind": "RawLiteral",
+              "value": "App Group"
+            },
+            {
+              "label": "description",
+              "type": "Swift.Optional<Foundation.LocalizedStringResource>",
+              "valueKind": "RawLiteral",
+              "value": "The group's identifier, for example group.com.example.app."
+            },
+            {
+              "label": "default",
+              "type": "Swift.Optional<Swift.String>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "inputOptions",
+              "type": "Swift.Optional<Swift.String.IntentInputOptions>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "requestValueDialog",
+              "type": "Swift.Optional<AppIntents.IntentDialog>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "inputConnectionBehavior",
+              "type": "AppIntents.InputConnectionBehavior",
+              "valueKind": "Runtime"
+            }
+          ]
+        },
+        "propertyWrappers": [
+          {
+            "type": "AppIntents.IntentParameter",
+            "file": "WQShortcuts.swift",
+            "line": 296,
+            "arguments": [
+              {
+                "label": "title",
+                "type": "Foundation.LocalizedStringResource",
+                "valueKind": "RawLiteral",
+                "value": "App Group"
+              },
+              {
+                "label": "description",
+                "type": "Swift.Optional<Foundation.LocalizedStringResource>",
+                "valueKind": "RawLiteral",
+                "value": "The group's identifier, for example group.com.example.app."
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "label": "$groupID",
+        "type": "AppIntents.IntentParameter<Swift.String>",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "false",
+        "isComputed": "true",
+        "file": "WQShortcuts.swift",
+        "line": 297,
+        "valueKind": "Runtime"
+      },
+      {
+        "label": "parameterSummary",
+        "type": "some AppIntents.ParameterSummary",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "true",
+        "file": "WQShortcuts.swift",
+        "line": 299,
+        "valueKind": "InitCall",
+        "value": {
+          "type": "AppIntents.IntentParameterSummary<WQFiles.WQBackUpAppGroupIntent>",
+          "arguments": [
+            {
+              "label": "",
+              "type": "AppIntents.ParameterSummaryString<WQFiles.WQBackUpAppGroupIntent>",
+              "valueKind": "InterpolatedStringLiteral",
+              "value": {
+                "segments": [
+                  {
+                    "valueKind": "RawLiteral",
+                    "value": "Back up the App Group "
+                  },
+                  {
+                    "valueKind": "KeyPath",
+                    "value": {
+                      "path": "$groupID",
+                      "rootType": "WQFiles.WQBackUpAppGroupIntent",
+                      "components": [
+                        {
+                          "label": "$groupID",
+                          "type": "AppIntents.IntentParameter<Swift.String>"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "valueKind": "RawLiteral",
+                    "value": ""
+                  }
+                ]
+              }
+            },
+            {
+              "label": "table",
+              "type": "Swift.Optional<Swift.String>",
+              "valueKind": "NilLiteral"
+            }
+          ]
+        }
+      }
+    ],
+    "availabilityAttributes": [
+      {
+        "platform": "iOS",
+        "introducedVersion": "16.0",
+        "isUnavailable": false,
+        "isDeprecated": false
+      }
+    ]
+  },
+  {
+    "typeName": "WQFiles.WQListBackupsIntent",
+    "mangledTypeName": "7WQFiles19WQListBackupsIntentV",
+    "kind": "struct",
+    "file": "WQShortcuts.swift",
+    "line": 309,
+    "conformances": [
+      "AppIntents.AppIntent",
+      "AppIntents.PersistentlyIdentifiable",
+      "AppIntents._SupportsAppDependencies",
+      "Swift.Sendable",
+      "Swift.SendableMetatype"
+    ],
+    "allConformances": [
+      {
+        "protocolName": "AppIntents.AppIntent",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "AppIntents.PersistentlyIdentifiable",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "AppIntents._SupportsAppDependencies",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "Swift.Sendable",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "Swift.SendableMetatype",
+        "conformanceDefiningModule": "WQFiles"
+      }
+    ],
+    "associatedTypeAliases": [
+      {
+        "typeAliasName": "PerformResult",
+        "substitutedTypeName": "some AppIntents.ReturnsValue<Swift.Array<Swift.String>>",
+        "substitutedMangledTypeName": "7WQFiles19WQListBackupsIntentV7performQryYaKFQOy_Qo_",
+        "opaqueTypeProtocolRequirements": [
+          "AppIntents.ReturnsValue"
+        ],
+        "opaqueTypeSameTypeRequirements": [
+          {
+            "typeAliasName": "AppIntents.IntentResult.Value",
+            "substitutedTypeName": "Swift.Array<Swift.String>",
+            "substitutedMangledTypeName": "SaySSG"
+          }
+        ]
+      },
+      {
+        "typeAliasName": "SummaryContent",
+        "substitutedTypeName": "some AppIntents.ParameterSummary",
+        "substitutedMangledTypeName": "7WQFiles19WQListBackupsIntentV16parameterSummaryQrvpZQOy_Qo_",
+        "opaqueTypeProtocolRequirements": [
+          "AppIntents.ParameterSummary"
+        ],
+        "opaqueTypeSameTypeRequirements": []
+      }
+    ],
+    "properties": [
+      {
+        "label": "_identifier",
+        "type": "AppIntents.IntentParameter<Swift.String>",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "false",
+        "isComputed": "false",
+        "file": "WQShortcuts.swift",
+        "line": 318,
+        "valueKind": "InitCall",
+        "value": {
+          "type": "AppIntents.IntentParameter<Swift.String>",
+          "arguments": [
+            {
+              "label": "title",
+              "type": "Foundation.LocalizedStringResource",
+              "valueKind": "RawLiteral",
+              "value": "App or App Group"
+            },
+            {
+              "label": "description",
+              "type": "Swift.Optional<Foundation.LocalizedStringResource>",
+              "valueKind": "RawLiteral",
+              "value": "The app's bundle identifier or the group's identifier, for example com.example.app or group.com.example.app."
+            },
+            {
+              "label": "default",
+              "type": "Swift.Optional<Swift.String>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "inputOptions",
+              "type": "Swift.Optional<Swift.String.IntentInputOptions>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "requestValueDialog",
+              "type": "Swift.Optional<AppIntents.IntentDialog>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "inputConnectionBehavior",
+              "type": "AppIntents.InputConnectionBehavior",
+              "valueKind": "Runtime"
+            }
+          ]
+        }
+      },
+      {
+        "label": "title",
+        "type": "Foundation.LocalizedStringResource",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "false",
+        "file": "WQShortcuts.swift",
+        "line": 310,
+        "valueKind": "RawLiteral",
+        "value": "List App Backups"
+      },
+      {
+        "label": "description",
+        "type": "AppIntents.IntentDescription",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "false",
+        "file": "WQShortcuts.swift",
+        "line": 311,
+        "valueKind": "InitCall",
+        "value": {
+          "type": "AppIntents.IntentDescription",
+          "arguments": [
+            {
+              "label": "",
+              "type": "Foundation.LocalizedStringResource",
+              "valueKind": "RawLiteral",
+              "value": "Gives the folders of the backups NVD Files holds for an app or an App Group, newest first. Nothing is changed. Needs Allow Shortcuts to Read Files in NVD Files' settings."
+            },
+            {
+              "label": "categoryName",
+              "type": "Swift.Optional<Foundation.LocalizedStringResource>",
+              "valueKind": "RawLiteral",
+              "value": "Apps"
+            },
+            {
+              "label": "searchKeywords",
+              "type": "Swift.Array<Foundation.LocalizedStringResource>",
+              "valueKind": "Runtime"
+            }
+          ]
+        }
+      },
+      {
+        "label": "openAppWhenRun",
+        "type": "Swift.Bool",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "false",
+        "file": "WQShortcuts.swift",
+        "line": 314,
+        "valueKind": "RawLiteral",
+        "value": "false"
+      },
+      {
+        "label": "identifier",
+        "type": "Swift.String",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "false",
+        "isComputed": "true",
+        "file": "WQShortcuts.swift",
+        "line": 318,
+        "valueKind": "InitCall",
+        "value": {
+          "type": "AppIntents.IntentParameter<Swift.String>",
+          "arguments": [
+            {
+              "label": "title",
+              "type": "Foundation.LocalizedStringResource",
+              "valueKind": "RawLiteral",
+              "value": "App or App Group"
+            },
+            {
+              "label": "description",
+              "type": "Swift.Optional<Foundation.LocalizedStringResource>",
+              "valueKind": "RawLiteral",
+              "value": "The app's bundle identifier or the group's identifier, for example com.example.app or group.com.example.app."
+            },
+            {
+              "label": "default",
+              "type": "Swift.Optional<Swift.String>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "inputOptions",
+              "type": "Swift.Optional<Swift.String.IntentInputOptions>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "requestValueDialog",
+              "type": "Swift.Optional<AppIntents.IntentDialog>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "inputConnectionBehavior",
+              "type": "AppIntents.InputConnectionBehavior",
+              "valueKind": "Runtime"
+            }
+          ]
+        },
+        "propertyWrappers": [
+          {
+            "type": "AppIntents.IntentParameter",
+            "file": "WQShortcuts.swift",
+            "line": 316,
+            "arguments": [
+              {
+                "label": "title",
+                "type": "Foundation.LocalizedStringResource",
+                "valueKind": "RawLiteral",
+                "value": "App or App Group"
+              },
+              {
+                "label": "description",
+                "type": "Swift.Optional<Foundation.LocalizedStringResource>",
+                "valueKind": "RawLiteral",
+                "value": "The app's bundle identifier or the group's identifier, for example com.example.app or group.com.example.app."
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "label": "$identifier",
+        "type": "AppIntents.IntentParameter<Swift.String>",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "false",
+        "isComputed": "true",
+        "file": "WQShortcuts.swift",
+        "line": 318,
+        "valueKind": "Runtime"
+      },
+      {
+        "label": "parameterSummary",
+        "type": "some AppIntents.ParameterSummary",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "true",
+        "file": "WQShortcuts.swift",
+        "line": 320,
+        "valueKind": "InitCall",
+        "value": {
+          "type": "AppIntents.IntentParameterSummary<WQFiles.WQListBackupsIntent>",
+          "arguments": [
+            {
+              "label": "",
+              "type": "AppIntents.ParameterSummaryString<WQFiles.WQListBackupsIntent>",
+              "valueKind": "InterpolatedStringLiteral",
+              "value": {
+                "segments": [
+                  {
+                    "valueKind": "RawLiteral",
+                    "value": "List the backups of "
+                  },
+                  {
+                    "valueKind": "KeyPath",
+                    "value": {
+                      "path": "$identifier",
+                      "rootType": "WQFiles.WQListBackupsIntent",
+                      "components": [
+                        {
+                          "label": "$identifier",
+                          "type": "AppIntents.IntentParameter<Swift.String>"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "valueKind": "RawLiteral",
+                    "value": ""
+                  }
+                ]
+              }
+            },
+            {
+              "label": "table",
+              "type": "Swift.Optional<Swift.String>",
+              "valueKind": "NilLiteral"
+            }
+          ]
+        }
+      }
+    ],
+    "availabilityAttributes": [
+      {
+        "platform": "iOS",
+        "introducedVersion": "16.0",
+        "isUnavailable": false,
+        "isDeprecated": false
+      }
+    ]
+  },
+  {
+    "typeName": "WQFiles.WQRestoreBackupIntent",
+    "mangledTypeName": "7WQFiles21WQRestoreBackupIntentV",
+    "kind": "struct",
+    "file": "WQShortcuts.swift",
+    "line": 330,
+    "conformances": [
+      "AppIntents.AppIntent",
+      "AppIntents.PersistentlyIdentifiable",
+      "AppIntents._SupportsAppDependencies",
+      "Swift.Sendable",
+      "Swift.SendableMetatype"
+    ],
+    "allConformances": [
+      {
+        "protocolName": "AppIntents.AppIntent",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "AppIntents.PersistentlyIdentifiable",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "AppIntents._SupportsAppDependencies",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "Swift.Sendable",
+        "conformanceDefiningModule": "WQFiles"
+      },
+      {
+        "protocolName": "Swift.SendableMetatype",
+        "conformanceDefiningModule": "WQFiles"
+      }
+    ],
+    "associatedTypeAliases": [
+      {
+        "typeAliasName": "PerformResult",
+        "substitutedTypeName": "some AppIntents.ReturnsValue<Swift.String>",
+        "substitutedMangledTypeName": "7WQFiles21WQRestoreBackupIntentV7performQryYaKFQOy_Qo_",
+        "opaqueTypeProtocolRequirements": [
+          "AppIntents.ReturnsValue"
+        ],
+        "opaqueTypeSameTypeRequirements": [
+          {
+            "typeAliasName": "AppIntents.IntentResult.Value",
+            "substitutedTypeName": "Swift.String",
+            "substitutedMangledTypeName": "SS"
+          }
+        ]
+      },
+      {
+        "typeAliasName": "SummaryContent",
+        "substitutedTypeName": "some AppIntents.ParameterSummary",
+        "substitutedMangledTypeName": "7WQFiles21WQRestoreBackupIntentV16parameterSummaryQrvpZQOy_Qo_",
+        "opaqueTypeProtocolRequirements": [
+          "AppIntents.ParameterSummary"
+        ],
+        "opaqueTypeSameTypeRequirements": []
+      }
+    ],
+    "properties": [
+      {
+        "label": "_backup",
+        "type": "AppIntents.IntentParameter<Swift.String>",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "false",
+        "isComputed": "false",
+        "file": "WQShortcuts.swift",
+        "line": 338,
+        "valueKind": "InitCall",
+        "value": {
+          "type": "AppIntents.IntentParameter<Swift.String>",
+          "arguments": [
+            {
+              "label": "title",
+              "type": "Foundation.LocalizedStringResource",
+              "valueKind": "RawLiteral",
+              "value": "Backup"
+            },
+            {
+              "label": "description",
+              "type": "Swift.Optional<Foundation.LocalizedStringResource>",
+              "valueKind": "RawLiteral",
+              "value": "The backup's folder, as List App Backups or Back Up App Data gives it."
+            },
+            {
+              "label": "default",
+              "type": "Swift.Optional<Swift.String>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "inputOptions",
+              "type": "Swift.Optional<Swift.String.IntentInputOptions>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "requestValueDialog",
+              "type": "Swift.Optional<AppIntents.IntentDialog>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "inputConnectionBehavior",
+              "type": "AppIntents.InputConnectionBehavior",
+              "valueKind": "Runtime"
+            }
+          ]
+        }
+      },
+      {
+        "label": "title",
+        "type": "Foundation.LocalizedStringResource",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "false",
+        "file": "WQShortcuts.swift",
+        "line": 331,
+        "valueKind": "RawLiteral",
+        "value": "Restore App Backup"
+      },
+      {
+        "label": "description",
+        "type": "AppIntents.IntentDescription",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "false",
+        "file": "WQShortcuts.swift",
+        "line": 332,
+        "valueKind": "InitCall",
+        "value": {
+          "type": "AppIntents.IntentDescription",
+          "arguments": [
+            {
+              "label": "",
+              "type": "Foundation.LocalizedStringResource",
+              "valueKind": "RawLiteral",
+              "value": "Replaces the data of an app or App Group with one of its NVD Files backups, like Restore in Apps, and gives the data folder. It does not ask: the current data is backed up first and put back if anything fails. Close the app first. A backup that is unverified or was changed after it was made is refused. Needs Allow Shortcuts to Change Files in NVD Files' settings."
+            },
+            {
+              "label": "categoryName",
+              "type": "Swift.Optional<Foundation.LocalizedStringResource>",
+              "valueKind": "RawLiteral",
+              "value": "Apps"
+            },
+            {
+              "label": "searchKeywords",
+              "type": "Swift.Array<Foundation.LocalizedStringResource>",
+              "valueKind": "Runtime"
+            }
+          ]
+        }
+      },
+      {
+        "label": "openAppWhenRun",
+        "type": "Swift.Bool",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "false",
+        "file": "WQShortcuts.swift",
+        "line": 335,
+        "valueKind": "RawLiteral",
+        "value": "false"
+      },
+      {
+        "label": "backup",
+        "type": "Swift.String",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "false",
+        "isComputed": "true",
+        "file": "WQShortcuts.swift",
+        "line": 338,
+        "valueKind": "InitCall",
+        "value": {
+          "type": "AppIntents.IntentParameter<Swift.String>",
+          "arguments": [
+            {
+              "label": "title",
+              "type": "Foundation.LocalizedStringResource",
+              "valueKind": "RawLiteral",
+              "value": "Backup"
+            },
+            {
+              "label": "description",
+              "type": "Swift.Optional<Foundation.LocalizedStringResource>",
+              "valueKind": "RawLiteral",
+              "value": "The backup's folder, as List App Backups or Back Up App Data gives it."
+            },
+            {
+              "label": "default",
+              "type": "Swift.Optional<Swift.String>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "inputOptions",
+              "type": "Swift.Optional<Swift.String.IntentInputOptions>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "requestValueDialog",
+              "type": "Swift.Optional<AppIntents.IntentDialog>",
+              "valueKind": "NilLiteral"
+            },
+            {
+              "label": "inputConnectionBehavior",
+              "type": "AppIntents.InputConnectionBehavior",
+              "valueKind": "Runtime"
+            }
+          ]
+        },
+        "propertyWrappers": [
+          {
+            "type": "AppIntents.IntentParameter",
+            "file": "WQShortcuts.swift",
+            "line": 337,
+            "arguments": [
+              {
+                "label": "title",
+                "type": "Foundation.LocalizedStringResource",
+                "valueKind": "RawLiteral",
+                "value": "Backup"
+              },
+              {
+                "label": "description",
+                "type": "Swift.Optional<Foundation.LocalizedStringResource>",
+                "valueKind": "RawLiteral",
+                "value": "The backup's folder, as List App Backups or Back Up App Data gives it."
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "label": "$backup",
+        "type": "AppIntents.IntentParameter<Swift.String>",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "false",
+        "isComputed": "true",
+        "file": "WQShortcuts.swift",
+        "line": 338,
+        "valueKind": "Runtime"
+      },
+      {
+        "label": "parameterSummary",
+        "type": "some AppIntents.ParameterSummary",
+        "mangledTypeName": "n/a - deprecated",
+        "isStatic": "true",
+        "isComputed": "true",
+        "file": "WQShortcuts.swift",
+        "line": 340,
+        "valueKind": "InitCall",
+        "value": {
+          "type": "AppIntents.IntentParameterSummary<WQFiles.WQRestoreBackupIntent>",
+          "arguments": [
+            {
+              "label": "",
+              "type": "AppIntents.ParameterSummaryString<WQFiles.WQRestoreBackupIntent>",
+              "valueKind": "InterpolatedStringLiteral",
+              "value": {
+                "segments": [
+                  {
+                    "valueKind": "RawLiteral",
+                    "value": "Restore the backup "
+                  },
+                  {
+                    "valueKind": "KeyPath",
+                    "value": {
+                      "path": "$backup",
+                      "rootType": "WQFiles.WQRestoreBackupIntent",
+                      "components": [
+                        {
+                          "label": "$backup",
+                          "type": "AppIntents.IntentParameter<Swift.String>"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "valueKind": "RawLiteral",
+                    "value": ""
+                  }
+                ]
+              }
+            },
+            {
+              "label": "table",
+              "type": "Swift.Optional<Swift.String>",
+              "valueKind": "NilLiteral"
+            }
+          ]
+        }
+      }
+    ],
+    "availabilityAttributes": [
+      {
+        "platform": "iOS",
+        "introducedVersion": "16.0",
+        "isUnavailable": false,
+        "isDeprecated": false
       }
     ]
   }

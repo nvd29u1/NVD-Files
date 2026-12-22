@@ -58,6 +58,9 @@ WQShortcutResult *wq_shortcut_delete(NSString *path);
 // Apps, by bundle id (implemented with the Apps code in WQApps.m).
 // Clears Library/Caches and tmp. Needs the setting and Allow Deleting.
 WQShortcutResult *wq_shortcut_clean_caches(NSString *bundleID);
+// The same for every app and extension (not WQ Files). Containers that can't be
+// cleaned are left out (see Log); bytes is the total freed.
+WQShortcutResult *wq_shortcut_clean_all_caches(void);
 // Backs up Documents and Library like Apps → Back Up. Needs the setting.
 WQShortcutResult *wq_shortcut_backup_app(NSString *bundleID);
 // Backs up an App Group's folder like App Groups… → Back Up Data. Needs the setting.
@@ -80,6 +83,9 @@ WQShortcutResult *wq_shortcut_perform(NSString *what, WQShortcutGate gate, WQSho
 // For WQApps.m: the refusal when the setting (and, with `deleting`, Allow
 // Deleting) is off; nil when the action may run.
 WQShortcutResult *_Nullable wq_shortcut_refusal(BOOL deleting);
+// Allow Shortcuts to Read Files is off: for actions that change something and
+// also take data to where the Files app shows it (Copy, Move, the backups).
+WQShortcutResult *_Nullable wq_shortcut_read_refusal(void);
 WQShortcutResult *wq_shortcut_failure(NSString *_Nullable message);
 
 NS_ASSUME_NONNULL_END

@@ -1,6 +1,6 @@
 //
 //  main.m
-//  WQ Files
+//  NVD Files
 //
 //  Proof-of-concept file browser for iOS 27 that reaches other containers
 //  through the worse_query sandbox escape by Taj C (forcequit),
@@ -13,7 +13,9 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <sys/sysctl.h>
 #import <sys/utsname.h>
+#import "WQTextSupport.h"
 #import "WQAccess.h"
+#import "WQHotdog.h"
 #import "WQShortcuts.h"
 #import "WQLaunchServices.h"
 #import "WQUI.h"
@@ -41,6 +43,7 @@
 #import "NVDEffects.h"
 #import "WQInspector.h"
 #import "WQCrash.h"
+#import "WQWindows.h"
 #import <AVKit/AVKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
@@ -71,6 +74,8 @@ static BOOL wq_regular_file_for_ui(NSString *path)
 @property (nonatomic) BOOL isLink;
 @property (nonatomic) BOOL isRegular;
 @property (nonatomic) unsigned long long size;
+// Space on disk (wq_allocated_size): far below `size` for a sparse file (#110).
+@property (nonatomic) unsigned long long diskSize;
 @property (nonatomic) mode_t mode;
 @property (nonatomic) uid_t uid;
 // Owner and mode keep this app out (issue #57): the row is dimmed and a tap
@@ -85,6 +90,9 @@ static BOOL wq_regular_file_for_ui(NSString *path)
 @property (nonatomic) BOOL folderSizeLimited;
 // Device, inode and type when listed: delete/rename/move act only on this object.
 @property (nonatomic, copy, nullable) NSDictionary<NSString *, NSNumber *> *identity;
+// wq_thumbnail_kind, worked out once per item (a type lookup by extension):
+// 0 not yet, 1 none, 2 a picture or video.
+@property (nonatomic) uint8_t thumbnailState;
 @end
 
 @implementation WQItem
@@ -98,11 +106,16 @@ static BOOL wq_regular_file_for_ui(NSString *path)
 // Settings → Show Item Counts (off by default): lists every subfolder, which
 // is slow in other apps' containers.
 static NSString *const kWQShowItemCountsPref = @"WQShowItemCounts";
-// Reopen Last Folder (issue #41), on by default.
-// NVD 2.1: Check for Updates removed — NVD Files must not read
-// WQFiles' GitHub release list. No network access in this build.
+// Reopen Last Folder (issue #41): off for new installations (wq_apply_new_install_defaults),
+// on for those who had it before. Check for Updates: on by default.
 static NSString *const kWQReopenOffPref = @"WQReopenLastFolderOff";
 static NSString *const kWQLastFolderPref = @"WQLastFolder";
+// Settings → Restore Windows (off by default): every window comes back at
+// launch. Off, launch keeps only the window in front, and only with Reopen
+// Last Folder on.
+static NSString *const kWQRestoreWindowsPref = @"WQRestoreWindows";
+static NSString *const kWQUpdateCheckOffPref = @"WQUpdateCheckOff";
+static NSString *const kWQUpdateCheckedPref = @"WQUpdateCheckedAt";
 static BOOL wq_show_item_counts(void)
 {
     return [NSUserDefaults.standardUserDefaults boolForKey:kWQShowItemCountsPref];
@@ -134,7 +147,7 @@ static void wq_configure_shortcuts_row(UITableViewCell *cell, UIListContentConfi
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
 }
 
-static NSString *const kWQStoreIconsFooter = @"App Store Icons: other apps' icons can't be read with the technique. When on, NVD Files asks Apple's App Store for them, which sends the ids of your apps and your region to Apple. Sideloaded apps keep the placeholder.";
+static NSString *const kWQStoreIconsFooter = @"App Store Icons: other apps' icons can't be read with worse_query. When on, NVD Files asks Apple's App Store for them, which sends the ids of your apps to Apple, along with your region and preferred languages. For a sideloaded app, touch and hold it and use Choose Icon.";
 static BOOL wq_show_folder_sizes(void)
 {
     return [NSUserDefaults.standardUserDefaults boolForKey:kWQShowFolderSizesPref];
@@ -196,6 +209,9 @@ static void wq_add_recent(NSString *rawPath, NSString *title, BOOL directory, BO
 typedef NS_ENUM(NSInteger, WQViewKind) { WQViewText, WQViewPlist, WQViewImage, WQViewHex };
 
 static const NSUInteger kViewLimit = 4 * 1024 * 1024;
+// The XML text of a binary plist can be far larger than the file (shared
+// objects are written out each time): the viewer shows at most this much.
+static const NSUInteger kWQPlistXMLViewLimit = 16 * 1024 * 1024;
 static const NSUInteger kHexLimit = 64 * 1024;
 
 // Parsing and image creation happen on the I/O queue; the main thread only
@@ -204,6 +220,7 @@ static const NSUInteger kHexLimit = 64 * 1024;
 @property (nonatomic) BOOL truncated;
 @property (nonatomic, strong) NSString *plistText;
 @property (nonatomic) NSPropertyListFormat plistFormat;
+@property (nonatomic) BOOL plistDatesRounded;   // binary plist with fractional dates: XML is read only
 @property (nonatomic, strong) UIImage *image;
 @property (nonatomic, strong) NSString *text;
 @property (nonatomic, strong) NSString *hexText;
@@ -251,6 +268,12 @@ static NSString *wq_file_hex_dump(NSData *data, BOOL truncated)
     NSDictionary<NSString *, NSNumber *> *_version;
     NSString *_syntaxLanguage;
     NSUInteger _syntaxGeneration;
+    WQScanCancellation *_syntaxRun;   // the tokenizer run going on, cancelled by the next
+}
+
+- (void)dealloc
+{
+    [_syntaxRun cancel];   // a closed viewer stops coloring its text
 }
 
 static UIColor *wq_syntax_color(WQSyntaxKind kind)
@@ -280,11 +303,14 @@ static UIColor *wq_syntax_color(WQSyntaxKind kind)
         if (!strongSelf || generation != strongSelf->_syntaxGeneration) return;
         NSString *text = [strongSelf->_textView.text copy];
         if (text.length > kWQSyntaxMaxLength) return;
+        // The tokenizer polls its own flag, made here on the main thread:
+        // it never reads this controller off the main thread (review de650ed),
+        // and never holds the last reference to it there.
+        [strongSelf->_syntaxRun cancel];
+        WQScanCancellation *run = [WQScanCancellation new];
+        strongSelf->_syntaxRun = run;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSData *tokens = wq_syntax_tokens(text, language, ^BOOL {
-                WQFileViewController *s = weakSelf;
-                return !s || generation != s->_syntaxGeneration;
-            });
+            NSData *tokens = wq_syntax_tokens(text, language, ^BOOL { return run.isCancelled; });
             if (!tokens) return;
             dispatch_async(dispatch_get_main_queue(), ^{
                 WQFileViewController *s = weakSelf;
@@ -340,7 +366,7 @@ static UIColor *wq_syntax_color(WQSyntaxKind kind)
     _textView.delegate = self;
     [self.view addSubview:_textView];
     __weak typeof(self) weakSelf = self;
-    self.navigationItem.backAction = [UIAction actionWithHandler:^(UIAction *__unused a) { [weakSelf leave]; }];
+    wq_set_back_action(self, ^{ [weakSelf leave]; });
     _imageView = [UIImageView new];
     _imageView.translatesAutoresizingMaskIntoConstraints = NO;
     _imageView.contentMode = UIViewContentModeScaleAspectFit;
@@ -411,26 +437,26 @@ static UIImage *wq_downsampled_image(NSString *path, NSData *head, NSDictionary 
         NSDictionary *version = wq_file_version(path);
         if (data && (!before || !version || ![before isEqualToDictionary:version])) {
             data = nil;
-            error = version ? @"The file changed while it was being read. Open it again."
-                            : @"Could not establish a stable file version. Open it again.";
+            error = version ? WQLocalized(@"The file changed while it was being read. Open it again.")
+                            : WQLocalized(@"Could not establish a stable file version. Open it again.");
         }
         WQFileDisplay *display = nil;
         if (data) {
             display = [WQFileDisplay new];
             display.truncated = data.length > kViewLimit;
             NSData *view = display.truncated ? [data subdataWithRange:NSMakeRange(0, kViewLimit)] : data;
+            // The cut can land inside a UTF-8 character: text keeps only whole ones.
+            NSData *textView = display.truncated ? WQUTF8Prefix(data, kViewLimit) : data;
             if (!display.truncated) {
+                // Real binary and XML property lists only; text that merely
+                // parses as OpenStep stays text (WQPXMLViewFor).
                 NSPropertyListFormat format = 0;
-                id plist = [NSPropertyListSerialization propertyListWithData:view options:0 format:&format error:nil];
-                if (plist) {
-                    NSData *xml = [NSPropertyListSerialization dataWithPropertyList:plist
-                                                                            format:NSPropertyListXMLFormat_v1_0
-                                                                           options:0 error:nil];
-                    NSString *text = xml ? [[NSString alloc] initWithData:xml encoding:NSUTF8StringEncoding] : nil;
-                    if (text) {
-                        display.plistFormat = format;
-                        display.plistText = text;
-                    }
+                NSString *text = nil;
+                WQPXMLView xmlView = WQPXMLViewFor(view, kWQPlistXMLViewLimit, &text, &format);
+                if (xmlView != WQPXMLViewNone) {
+                    display.plistFormat = format;
+                    display.plistText = text;
+                    display.plistDatesRounded = xmlView == WQPXMLViewReadOnlyDates;
                 }
             }
             // A picture larger than the view limit: the first 4 MB alone decode
@@ -446,7 +472,7 @@ static UIImage *wq_downsampled_image(NSString *path, NSData *head, NSDictionary 
             if (!display.plistText && !display.image) {
                 display.image = [UIImage imageWithData:view];
                 if (!display.image) {
-                    NSString *text = [[NSString alloc] initWithData:view encoding:NSUTF8StringEncoding];
+                    NSString *text = [[NSString alloc] initWithData:textView encoding:NSUTF8StringEncoding];
                     if (text && ![text containsString:@"\0"]) display.text = text;
                     else display.hexText = wq_file_hex_dump(view, display.truncated);
                 }
@@ -466,8 +492,20 @@ static UIImage *wq_downsampled_image(NSString *path, NSData *head, NSDictionary 
             self.navigationItem.prompt = info.length ? info : nil;
             if (wq_permission_hint(path, YES)) self->_readOnly = YES;   // only the owner may write it
             [self showDisplay:display];
+            [self markReadOnly];
         });
     });
+}
+
+// Says so in the prompt when text that could be edited can't be (opened
+// read-only, or iOS refuses saving it), unless the reason is already there.
+- (void)markReadOnly
+{
+    if (!_readOnly || _kind == WQViewImage) return;
+    NSString *mark = WQLocalized(@"read only");
+    NSString *prompt = self.navigationItem.prompt;
+    if ([prompt containsString:mark]) return;
+    self.navigationItem.prompt = prompt.length ? [prompt stringByAppendingFormat:@" · %@", mark] : mark;
 }
 
 - (void)showDisplay:(WQFileDisplay *)display
@@ -479,10 +517,12 @@ static UIImage *wq_downsampled_image(NSString *path, NSData *head, NSDictionary 
         _textView.text = display.plistText;
         _syntaxLanguage = @"xml";
         [self highlightAfter:0];
-        if (!WQPlistFormatIsWritable(display.plistFormat)) {
+        if (!WQPlistFormatIsWritable(display.plistFormat) || display.plistDatesRounded) {
             _readOnly = YES;
             NSString *prompt = self.navigationItem.prompt;
-            NSString *reason = WQLocalizedFormat(@"%@ · read only", WQLocalized(WQPlistFormatName(display.plistFormat)));
+            NSString *reason = display.plistDatesRounded
+                ? WQLocalized(@"Read only: XML would round its dates to the second. Edit it in the plist editor.")
+                : WQLocalizedFormat(@"%@ · read only", WQLocalized(WQPlistFormatName(display.plistFormat)));
             self.navigationItem.prompt = prompt.length ? [prompt stringByAppendingFormat:@" · %@", reason] : reason;
         }
         if (!_readOnly) [self enableEditing];
@@ -747,13 +787,39 @@ static void wq_media_copy(NSString *path, void (^done)(NSURL *_Nullable local, W
     });
 }
 
-// Plays audio and video. It streams the file through WQ Files (the media
+// Plays audio and video. It streams the file through NVD Files (the media
 // process can't read other apps' folders itself), so playback starts at once
 // and seeking reads only what's needed. Every range comes from one descriptor
 // opened here; if the file changes underneath, the stream fails and the file
 // is copied once instead. Types that can't stream that way, and files whose
 // stream fails, are copied to a temporary folder of their own and played from
 // there.
+// The media player borrows the audio session (Playback, so sound plays with
+// the silent switch on) and gives it back when it goes. Left active, iOS kept
+// NVD Files as the last media app: tapping the media controls in the Dynamic
+// Island, on the Lock Screen or in Control Center opened NVD Files, even after
+// it was quit. Tied to the player's lifetime: it ends when the player is
+// popped and released.
+@interface WQMediaSessionLease : NSObject
+@end
+
+@implementation WQMediaSessionLease
+
+- (void)dealloc
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSError *error = nil;
+        if (![AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:&error])
+            wq_log(@"media: audio session not released (%@)", error.localizedDescription ?: @"?");
+    });
+}
+
+@end
+
+static char kWQMediaSessionLeaseKey;
+
+static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void));
+
 static void wq_open_media(UINavigationController *nav, NSString *path, BOOL (^stillWanted)(void))
 {
     UIViewController *host = nav.topViewController;
@@ -765,6 +831,11 @@ static void wq_open_media(UINavigationController *nav, NSString *path, BOOL (^st
             if (!stillWanted()) return;
             [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback error:nil];
             AVPlayerViewController *player = [AVPlayerViewController new];
+            // No background audio, so no Now Playing entry either: it would
+            // only make iOS send media taps to NVD Files.
+            player.updatesNowPlayingInfoCenter = NO;
+            WQMediaSessionLease *lease = [WQMediaSessionLease new];
+            objc_setAssociatedObject(player, &kWQMediaSessionLeaseKey, lease, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             player.title = path.lastPathComponent;
             __weak AVPlayerViewController *weakPlayer = player;
             // Fallback: copy, then swap the copy into the same player. The
@@ -773,7 +844,7 @@ static void wq_open_media(UINavigationController *nav, NSString *path, BOOL (^st
                 wq_log(@"media: %@: %@; copying it first", path.lastPathComponent, why);
                 AVPlayerViewController *p = weakPlayer;
                 if (p && !p.player) p.player = [AVPlayer new];
-                UIAlertController *hud = wq_alert_controller(@"Preparing…", path.lastPathComponent, UIAlertControllerStyleAlert);
+                UIAlertController *hud = wq_alert_controller(@"Preparing…", WQVerbatim(path.lastPathComponent), UIAlertControllerStyleAlert);
                 UIViewController *presenter = p.viewIfLoaded.window ? p : host;
                 [presenter presentViewController:hud animated:YES completion:nil];
                 wq_media_copy(path, ^(NSURL *local, WQMediaCopyDir *dir, NSString *error) {
@@ -790,8 +861,9 @@ static void wq_open_media(UINavigationController *nav, NSString *path, BOOL (^st
                         [q.player replaceCurrentItemWithPlayerItem:[AVPlayerItem playerItemWithURL:local]];
                         [q.player play];
                     };
-                    if (presenter.presentedViewController == hud) [presenter dismissViewControllerAnimated:YES completion:finish];
-                    else finish();
+                    // Through the HUD's own presenter: with a search active
+                    // that is the search controller, not the folder.
+                    wq_dismiss_hud(hud, finish);
                 });
             };
             AVPlayerItem *item = nil;
@@ -816,17 +888,19 @@ static void wq_open_media(UINavigationController *nav, NSString *path, BOOL (^st
     });
 }
 
-static void wq_open_file(UINavigationController *nav, NSString *path, BOOL readOnly, WQOpenMode mode)
+static void wq_open_file(UINavigationController *nav, NSString *path, BOOL readOnlyAsked, WQOpenMode mode)
 {
     if (!nav || !path.length) return;
+    BOOL readOnly = readOnlyAsked;
     wq_add_recent(path, path.lastPathComponent, NO, readOnly);
     // All calls originate on the main thread. A newer explicit or automatic
     // open invalidates older sniff requests, and leaving the originating screen
     // also prevents a late push.
     NSUInteger request = ++wq_open_generation;
     UIViewController *origin = nav.topViewController;
-    void (^push)(WQOpenMode) = ^(WQOpenMode m) {
+    void (^push)(WQOpenMode, BOOL) = ^(WQOpenMode m, BOOL refused) {
         if (request != wq_open_generation || nav.topViewController != origin) return;
+        BOOL readOnly = readOnlyAsked || refused;
         if (m == WQOpenMedia) {
             wq_open_media(nav, path, ^BOOL { return request == wq_open_generation && nav.topViewController == origin; });
             return;
@@ -849,21 +923,30 @@ static void wq_open_file(UINavigationController *nav, NSString *path, BOOL readO
         }
         [nav pushViewController:vc animated:YES];
     };
-    if (!wq_regular_file_for_ui(path)) {
-        UIViewController *host = nav.topViewController;
-        struct stat st;
-        BOOL link = wq_stat(path, &st) && S_ISLNK(st.st_mode);
-        if (host) wq_alert(host, link ? @"Symbolic link" : @"Cannot open this item",
-                           link ? @"NVD Files does not follow symbolic links for viewing, sharing or editing."
-                                : @"Only regular files can be viewed.");
-        return;
-    }
     if (mode == WQOpenAuto && wq_is_media_name(path)) mode = WQOpenMedia;
-    if (mode != WQOpenAuto) { push(mode); return; }
+    // Checking the file can wait for access to its folder: never on the
+    // main thread, so a slow grant doesn't freeze the screen.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSData *head = wq_permission_hint(path, NO) ? nil : wq_read_range(path, 0, 4096, NULL);
-        WQOpenMode m = head ? wq_sniff(head) : WQOpenText;   // unreadable: the file viewer shows why
-        dispatch_async(dispatch_get_main_queue(), ^{ push(m); });
+        if (!wq_regular_file_for_ui(path)) {
+            struct stat st;
+            BOOL link = wq_stat(path, &st) && S_ISLNK(st.st_mode);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!origin || request != wq_open_generation || nav.topViewController != origin) return;
+                wq_alert(origin, link ? @"Symbolic link" : @"Cannot open this item",
+                         link ? @"NVD Files does not follow symbolic links for viewing, sharing or editing."
+                              : @"Only regular files can be viewed.");
+            });
+            return;
+        }
+        WQOpenMode m = mode;
+        if (m == WQOpenAuto) {
+            NSData *head = wq_permission_hint(path, NO) ? nil : wq_read_range(path, 0, 4096, NULL);
+            m = head ? wq_sniff(head) : WQOpenText;   // unreadable: the file viewer shows why
+        }
+        // A file that can be read but not saved opens read-only, before any
+        // edit is made, instead of failing only at Save (#101).
+        BOOL refused = !readOnly && m != WQOpenMedia && wq_write_refusal(path) != nil;
+        dispatch_async(dispatch_get_main_queue(), ^{ push(m, refused); });
     });
 }
 
@@ -936,6 +1019,49 @@ static NSString *wq_sort_direction_text(WQSortKey key, BOOL ascending)
     }
 }
 
+// ⋯ › Sort By, for folders and search results: the key, then its two
+// directions as choices of their own (A–Z / Z–A, Newest / Oldest first,
+// Largest / Smallest first). Tapping the chosen key again still reverses it.
+// Built when the menu opens, so the checkmarks show the current order.
+static UIMenu *wq_sort_menu(void (^changed)(void))
+{
+    WQSortKey current = wq_sort_key();
+    BOOL ascending = wq_sort_ascending();
+    NSArray *titles = @[@"Name", @"Date Modified", @"Date Created", @"Size"];
+    NSMutableArray<UIMenuElement *> *keys = [NSMutableArray new];
+    for (NSInteger key = WQSortName; key <= WQSortSize; key++) {
+        UIAction *action = [UIAction actionWithTitle:WQLocalizedNullable(titles[(NSUInteger)key]) image:nil identifier:nil handler:^(UIAction *__unused a) {
+            wq_choose_sort((WQSortKey)key);
+            changed();
+        }];
+        action.state = key == current ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [keys addObject:action];
+    }
+    // Dates read best newest first, names A–Z: that one first.
+    NSMutableArray<UIMenuElement *> *directions = [NSMutableArray new];
+    NSArray<NSNumber *> *order = current == WQSortName ? @[@YES, @NO] : @[@NO, @YES];
+    for (NSNumber *up in order) {
+        UIAction *direction = [UIAction actionWithTitle:wq_sort_direction_text(current, up.boolValue) image:nil identifier:nil handler:^(UIAction *__unused a) {
+            [NSUserDefaults.standardUserDefaults setBool:up.boolValue forKey:kWQSortAscendingPref];
+            changed();
+        }];
+        direction.state = up.boolValue == ascending ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [directions addObject:direction];
+    }
+    UIAction *folders = [UIAction actionWithTitle:WQLocalizedNullable(@"Folders on Top") image:nil identifier:nil handler:^(UIAction *__unused a) {
+        [NSUserDefaults.standardUserDefaults setBool:!wq_folders_first() forKey:kWQFoldersFirstPref];
+        changed();
+    }];
+    folders.state = wq_folders_first() ? UIMenuElementStateOn : UIMenuElementStateOff;
+    UIMenu *sort = [UIMenu menuWithTitle:WQLocalizedNullable(@"Sort By") image:[UIImage systemImageNamed:@"arrow.up.arrow.down"] identifier:nil options:0 children:@[
+        [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:keys],
+        [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:directions],
+        [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[folders]],
+    ]];
+    sort.subtitle = WQLocalizedFormat(@"%@, %@", WQLocalizedNullable(titles[(NSUInteger)current]), wq_sort_direction_text(current, ascending));
+    return sort;
+}
+
 // An app's backup folder (Documents/AppBackups/<bundle id>): its backups are
 // named by date, and listed newest first like the restore picker.
 static BOOL wq_is_app_backup_folder(NSString *path)
@@ -966,9 +1092,13 @@ static NSArray<WQItem *> *wq_sorted_items(NSArray<WQItem *> *items, BOOL newestF
                 break;
             }
         }
-        NSComparisonResult byName = [(a.label ?: a.name ?: @"") localizedStandardCompare:(b.label ?: b.name ?: @"")];
-        if (key == WQSortName) r = byName;
-        if (r == NSOrderedSame) return byName;
+        // The localized name comparison is the slow part (review de650ed):
+        // only when the name sorts, or breaks a tie.
+        if (key == WQSortName || r == NSOrderedSame) {
+            NSComparisonResult byName = [(a.label ?: a.name ?: @"") localizedStandardCompare:(b.label ?: b.name ?: @"")];
+            if (key != WQSortName) return byName;
+            r = byName;
+        }
         return ascending ? r : (NSComparisonResult)-r;
     }];
 }
@@ -984,10 +1114,26 @@ static NSString *wq_index_letter(NSString *name)
 }
 
 static NSString *const kWQFavorites = @"WQFavorites";
+static NSString *const kWQFavoritesOnTopPref = @"WQFavoritesOnTop";   // new design: the section's place on the start screen
 
 static NSArray<NSDictionary *> *wq_favorites(void)
 {
-    return [NSUserDefaults.standardUserDefaults arrayForKey:kWQFavorites] ?: @[];
+    // Like wq_recents: a damaged preferences entry must not crash the start
+    // screen when its path or title is read.
+    NSMutableArray *valid = [NSMutableArray new];
+    for (id entry in [NSUserDefaults.standardUserDefaults arrayForKey:kWQFavorites] ?: @[]) {
+        if (![entry isKindOfClass:NSDictionary.class] || ![entry[@"path"] isKindOfClass:NSString.class]) continue;
+        if (entry[@"title"] && ![entry[@"title"] isKindOfClass:NSString.class]) continue;
+        if (entry[@"readOnly"] && ![entry[@"readOnly"] isKindOfClass:NSNumber.class]) continue;
+        [valid addObject:entry];
+    }
+    return valid;
+}
+
+static NSUInteger wq_favorite_index(NSArray<NSDictionary *> *favorites, NSString *path);
+BOOL wq_is_favorite(NSString *path)
+{
+    return wq_favorite_index(wq_favorites(), path) != NSNotFound;
 }
 
 static NSUInteger wq_favorite_index(NSArray<NSDictionary *> *favorites, NSString *path)
@@ -997,7 +1143,7 @@ static NSUInteger wq_favorite_index(NSArray<NSDictionary *> *favorites, NSString
     }];
 }
 
-static void wq_set_favorite(NSString *path, NSString *title, BOOL readOnly, BOOL add)
+void wq_set_favorite(NSString *path, NSString *_Nullable title, BOOL readOnly, BOOL add)
 {
     NSMutableArray *favorites = [wq_favorites() mutableCopy];
     NSUInteger index = wq_favorite_index(favorites, path);
@@ -1006,6 +1152,20 @@ static void wq_set_favorite(NSString *path, NSString *title, BOOL readOnly, BOOL
     else if (!add && index != NSNotFound)
         [favorites removeObjectAtIndex:index];
     [NSUserDefaults.standardUserDefaults setObject:favorites forKey:kWQFavorites];
+}
+
+// Moves the Favorite at `from` to `to` (issue #123). The indices are those of
+// wq_favorites(), the list every Favorites screen shows.
+static BOOL wq_move_favorite(NSUInteger from, NSUInteger to)
+{
+    NSMutableArray *favorites = [wq_favorites() mutableCopy];
+    if (from >= favorites.count || to >= favorites.count) return NO;
+    if (from == to) return YES;
+    NSDictionary *moved = favorites[from];
+    [favorites removeObjectAtIndex:from];
+    [favorites insertObject:moved atIndex:to];
+    [NSUserDefaults.standardUserDefaults setObject:favorites forKey:kWQFavorites];
+    return YES;
 }
 
 // Recent folders and files (home screen "Recent", classic Tools → Recent).
@@ -1029,6 +1189,20 @@ static void wq_save_recents(NSArray<NSDictionary *> *list)
 {
     [NSUserDefaults.standardUserDefaults setObject:list forKey:kWQRecents];
     [NSNotificationCenter.defaultCenter postNotificationName:kWQRecentsChanged object:nil];
+}
+
+// What the Containers list leaves out on this device, and why; nil when
+// everything is offered. hotd0g reaches only /private/var/mobile (Containers,
+// Media, and Library on iOS 27 only: iOS 15-18 refuse it, #98), so where it is the only route System Data, System Groups
+// and the rest of /private/var/containers are hidden, while Internal Daemons
+// are listed directly (no file-id scan).
+static NSString *wq_unreachable_areas_note(void)
+{
+    if (wq_system_areas_offered()) return nil;
+    // No App Group: hotd0g alone, whatever the iOS version.
+    if (!wq_worse_query_supported_os() || wq_system_areas_reachable())
+        return WQLocalized(@"With hotd0g, NVD Files reaches app, extension, daemon and App Group data and Media under /var/mobile. On iOS 18 and earlier, Library (/var/mobile/Library) is refused. System Data, System Groups and other folders under /var/containers can't be reached.");
+    return WQLocalized(@"On iOS 26, System Data and System Groups can't be reached (worse_query covers them on iOS 27 only), and Internal Daemons need a scan of every file id: the first one can take most of an hour on a well-used device, later ones only check new files.");
 }
 
 // The container a path lies in (".../Data/Application/<UUID>"), or nil.
@@ -1177,7 +1351,7 @@ static NSString *wq_temp_work_dir(NSString *prefix)
                      changed:(void (^)(mode_t mode))changed;
 @end
 
-// Get Info: what WQ Files knows about one item. Sizes of folders, item
+// Get Info: what NVD Files knows about one item. Sizes of folders, item
 // counts and a file's SHA-256 are worked out in the background; leaving the
 // screen stops that work.
 @interface WQInfoViewController : UITableViewController
@@ -1250,6 +1424,9 @@ static NSString *wq_info_date(struct timespec ts)
         show(WQLocalized(@"Kind"), kind);
         if (S_ISREG(st.st_mode)) show(WQLocalized(@"Size"), WQVerbatim([NSString stringWithFormat:@"%@ (%lld bytes)",
                                                                          wq_size_text((unsigned long long)st.st_size), (long long)st.st_size]));
+        // The space it takes: smaller than Size for a sparse file (#110).
+        if (S_ISREG(st.st_mode)) show(WQLocalized(@"On Disk"), WQVerbatim([NSString stringWithFormat:@"%@ (%llu bytes)",
+                                                                            wq_size_text(wq_allocated_size(&st)), wq_allocated_size(&st)]));
         if (S_ISDIR(st.st_mode)) show(WQLocalized(@"Size"), WQLocalized(@"Calculating…"));
         show(WQLocalized(@"Created"), WQVerbatim(wq_info_date(st.st_birthtimespec)));
         show(WQLocalized(@"Modified"), WQVerbatim(wq_info_date(st.st_mtimespec)));
@@ -1457,23 +1634,23 @@ static mode_t wq_permission_bit(NSInteger section, NSInteger row)
 {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section != 0) return;
-    UIAlertController *alert = wq_alert_controller(WQLocalized(@"Permissions"),
-        WQLocalized(@"Enter three octal digits, like 644 or 755."), UIAlertControllerStyleAlert);
+    UIAlertController *alert = wq_alert_controller(@"Permissions",
+        @"Enter three octal digits, like 644 or 755.", UIAlertControllerStyleAlert);
     NSString *current = [NSString stringWithFormat:@"%03o", (unsigned)_mode];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
         field.text = current;
         field.keyboardType = UIKeyboardTypeNumberPad;
     }];
-    [alert addAction:wq_alert_action(WQLocalized(@"Cancel"), UIAlertActionStyleCancel, nil)];
+    [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
     __weak typeof(self) weakSelf = self;
     __weak UIAlertController *weakAlert = alert;
-    [alert addAction:wq_alert_action(WQLocalized(@"OK"), UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+    [alert addAction:wq_alert_action(@"OK", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
         typeof(self) strongSelf = weakSelf;
         NSString *text = [weakAlert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
         if (!strongSelf) return;
         NSCharacterSet *octal = [[NSCharacterSet characterSetWithCharactersInString:@"01234567"] invertedSet];
         if (text.length != 3 || [text rangeOfCharacterFromSet:octal].location != NSNotFound) {
-            wq_alert(strongSelf, WQLocalized(@"Not changed"), WQLocalized(@"Enter three octal digits, like 644 or 755."));
+            wq_alert(strongSelf, @"Not changed", @"Enter three octal digits, like 644 or 755.");
             return;
         }
         strongSelf->_mode = (mode_t)strtoul(text.UTF8String, NULL, 8) & 0777;
@@ -1488,12 +1665,12 @@ static mode_t wq_permission_bit(NSInteger section, NSInteger row)
     // folder execute (to open it). Taking one away is confirmed first.
     mode_t needed = S_IRUSR | S_IWUSR | (_folder ? S_IXUSR : 0);
     if ((_original & needed & ~_mode) != 0) {
-        UIAlertController *alert = wq_alert_controller(WQLocalized(@"Permissions"),
-            WQLocalized(@"Without read and write for the owner (and execute, for a folder), the app this belongs to and NVD Files may no longer be able to use it. Change anyway?"),
+        UIAlertController *alert = wq_alert_controller(@"Permissions",
+            @"Without read and write for the owner (and execute, for a folder), the app this belongs to and NVD Files may no longer be able to use it. Change anyway?",
             UIAlertControllerStyleAlert);
-        [alert addAction:wq_alert_action(WQLocalized(@"Cancel"), UIAlertActionStyleCancel, nil)];
+        [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
         __weak typeof(self) weakSelf = self;
-        [alert addAction:wq_alert_action(WQLocalized(@"Change Anyway"), UIAlertActionStyleDestructive, ^(UIAlertAction *__unused a) {
+        [alert addAction:wq_alert_action(@"Change Anyway", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused a) {
             [weakSelf apply];
         })];
         [self presentViewController:alert animated:YES completion:nil];
@@ -1517,7 +1694,7 @@ static mode_t wq_permission_bit(NSInteger section, NSInteger row)
             if (!strongSelf) return;
             if (!ok) {
                 [strongSelf refresh];
-                wq_alert(strongSelf, WQLocalized(@"Not changed"), error);
+                wq_alert(strongSelf, @"Not changed", error);
                 return;
             }
             strongSelf->_original = mode;
@@ -1529,21 +1706,678 @@ static mode_t wq_permission_bit(NSInteger section, NSInteger row)
 
 @end
 
-@interface WQFolderSearchViewController : UITableViewController
+#pragma mark - Folder views: Icons, thumbnails, file kinds (#106)
+
+// ⋯ › List or Icons, for every folder; Thumbnails (on by default) shows
+// pictures and videos by their content instead of a generic icon.
+static NSString *const kWQFolderViewPref = @"WQFolderView";          // 0 List, 1 Icons
+static NSString *const kWQThumbnailsOffPref = @"WQThumbnailsOff";
+static BOOL wq_folder_icons(void) { return [NSUserDefaults.standardUserDefaults integerForKey:kWQFolderViewPref] == 1; }
+static BOOL wq_thumbnails_on(void) { return ![NSUserDefaults.standardUserDefaults boolForKey:kWQThumbnailsOffPref]; }
+static NSString *const kWQFolderViewChanged = @"WQFolderViewChanged";
+static void wq_set_folder_view(BOOL icons, BOOL thumbnails)
+{
+    [NSUserDefaults.standardUserDefaults setInteger:icons ? 1 : 0 forKey:kWQFolderViewPref];
+    [NSUserDefaults.standardUserDefaults setBool:!thumbnails forKey:kWQThumbnailsOffPref];
+    [NSNotificationCenter.defaultCenter postNotificationName:kWQFolderViewChanged object:nil];
+}
+
+// What a file is, as iOS names its type ("PNG image"); nil for folders and
+// for names that say nothing (no extension, or one iOS doesn't know).
+// A file's size as rows show it: its length, and for a sparse file (a disk
+// image, #110) also the much smaller space it takes, as iOS Settings counts.
+static NSString *wq_file_size_text(WQItem *item)
+{
+    NSString *size = wq_size_text(item.size);
+    static const unsigned long long kMB = 1024 * 1024;
+    if (item.diskSize >= item.size / 2 || item.size - item.diskSize < kMB) return size;
+    return WQLocalizedFormat(@"%@ (%@ on disk)", size, wq_size_text(item.diskSize));
+}
+
+static NSString *wq_kind_text(WQItem *item)
+{
+    if (item.isDir || item.isLink) return nil;
+    NSString *ext = item.name.pathExtension.lowercaseString;
+    if (!ext.length || ext.length > 12) return nil;
+    static NSMutableDictionary<NSString *, id> *kinds;
+    if (!kinds) kinds = [NSMutableDictionary new];
+    id known = kinds[ext];
+    if (!known) {
+        UTType *type = [UTType typeWithFilenameExtension:ext];
+        NSString *text = type && !type.dynamic && ![type isEqual:UTTypeData] ? type.localizedDescription : nil;
+        known = text.length ? text : (id)NSNull.null;
+        kinds[ext] = known;
+    }
+    return known == NSNull.null ? nil : known;
+}
+
+typedef NS_ENUM(NSInteger, WQThumbnailKind) { WQThumbnailNone, WQThumbnailImage, WQThumbnailVideo };
+// Pictures are read whole to be scaled down: larger ones keep their icon.
+static const unsigned long long kWQThumbnailImageLimit = 40ULL << 20;
+static const CGFloat kWQThumbnailPixels = 300;
+
+static WQThumbnailKind wq_thumbnail_kind(WQItem *item)
+{
+    if (!item.isRegular || item.isLink || item.unreadable || item.size == 0) return WQThumbnailNone;
+    NSString *ext = item.name.pathExtension;
+    if (!ext.length) return WQThumbnailNone;
+    UTType *type = [UTType typeWithFilenameExtension:ext];
+    if (!type) return WQThumbnailNone;
+    if ([type conformsToType:UTTypeImage]) return item.size <= kWQThumbnailImageLimit ? WQThumbnailImage : WQThumbnailNone;
+    if ([type conformsToType:UTTypeMovie] && [WQMediaStream contentTypeForFileName:item.name]) return WQThumbnailVideo;
+    return WQThumbnailNone;
+}
+
+// Same path, size and date: the same picture.
+// Path, size, change time to the nanosecond and inode (review de650ed): a
+// file replaced within the same second by one of the same size (a new
+// picture saved over the old) is not shown with the old picture.
+static NSString *wq_thumbnail_key(WQItem *item)
+{
+    return [NSString stringWithFormat:@"%@\n%llu\n%.9f\n%@", item.path, item.size,
+            item.modified.timeIntervalSince1970, item.identity[@"inode"] ?: @0];
+}
+
+static NSCache<NSString *, id> *wq_thumbnail_cache(void)
+{
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSCache new]; cache.countLimit = 800; });
+    return cache;
+}
+
+// A video frame that takes longer than this (a slow or huge file) is given
+// up for now, so the pictures queued behind it aren't held up.
+static const CFTimeInterval kWQThumbnailVideoDeadline = 8;
+
+// Read through NVD Files' own access, like opening the file: the system's
+// thumbnail service can't read other apps' folders. `readFailed`: the file
+// couldn't be read at all (as opposed to read but not decoded), which can
+// pass, e.g. while hotd0g is still granting the folder. `gaveUp`: a video
+// frame took past the deadline; not a verdict on the file either.
+static UIImage *wq_thumbnail_make(NSString *path, WQThumbnailKind kind, BOOL *readFailed, BOOL *gaveUp)
+{
+    CGImageRef image = NULL;
+    if (kind == WQThumbnailImage) {
+        NSData *data = wq_read(path, (NSUInteger)kWQThumbnailImageLimit + 1, NULL);
+        if (!data.length) { *readFailed = YES; return nil; }
+        if (data.length > kWQThumbnailImageLimit) return nil;
+        CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        if (!source) return nil;
+        NSDictionary *options = @{ (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                                   (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                                   (id)kCGImageSourceShouldCacheImmediately: @YES,
+                                   (id)kCGImageSourceThumbnailMaxPixelSize: @(kWQThumbnailPixels) };
+        image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+        CFRelease(source);
+    } else if (kind == WQThumbnailVideo) {
+        // A frame through the same streaming reader the player uses.
+        WQMediaFileReader *reader = [[WQMediaFileReader alloc] initWithDescriptor:wq_open_for_reading(path)];
+        if (!reader) { *readFailed = YES; return nil; }
+        // A range that can't be read while the frame is made is a read
+        // failure too, not "no picture"; past the deadline every read is
+        // refused, which ends the frame extraction.
+        __block BOOL rangeFailed = NO, late = NO;
+        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + kWQThumbnailVideoDeadline;
+        AVURLAsset *asset = [WQMediaStream assetForName:path.lastPathComponent size:reader.size
+            read:^NSData *(unsigned long long offset, NSUInteger length, NSString **error) {
+                if (CFAbsoluteTimeGetCurrent() > deadline) {
+                    late = YES;
+                    if (error) *error = @"thumbnail deadline";
+                    return nil;
+                }
+                NSData *data = [reader readOffset:offset length:length error:error];
+                if (!data) rangeFailed = YES;
+                return data;
+            }];
+        if (!asset) { *readFailed = rangeFailed; *gaveUp = late; return nil; }
+        AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+        generator.appliesPreferredTrackTransform = YES;
+        generator.maximumSize = CGSizeMake(kWQThumbnailPixels, kWQThumbnailPixels);
+        generator.requestedTimeToleranceBefore = kCMTimePositiveInfinity;
+        generator.requestedTimeToleranceAfter = kCMTimePositiveInfinity;
+        image = [generator copyCGImageAtTime:CMTimeMakeWithSeconds(1, 600) actualTime:NULL error:NULL];
+        if (!image && !late && !rangeFailed) image = [generator copyCGImageAtTime:kCMTimeZero actualTime:NULL error:NULL];
+        if (!image) { *readFailed = rangeFailed; *gaveUp = late; }
+    }
+    if (!image) return nil;
+    UIImage *result = [UIImage imageWithCGImage:image];
+    CGImageRelease(image);
+    return result;
+}
+
+// The cached thumbnail, or nil (then ask with wq_thumbnail_request).
+static UIImage *wq_thumbnail_cached(WQItem *item, BOOL *known)
+{
+    id cached = [wq_thumbnail_cache() objectForKey:wq_thumbnail_key(item)];
+    if (known) *known = cached != nil;
+    return [cached isKindOfClass:UIImage.class] ? cached : nil;
+}
+
+// Makes thumbnails one at a time, newest request first: the rows on screen
+// now come before those scrolled past, which are dropped after a while.
+// `arrived` runs on the main queue once the picture is there. A file that
+// couldn't be read is tried once more shortly after, and then not marked as
+// having no thumbnail: the next time it's shown, it's tried again (#118).
+// Only a file that was read but couldn't be decoded keeps its icon.
+// `owner`: the screen that shows it; a job whose screens are all gone or no
+// longer shown is skipped.
+static void wq_thumbnail_request(WQItem *item, UIViewController *owner, void (^arrived)(void))
+{
+    WQThumbnailKind kind = wq_thumbnail_kind(item);
+    if (kind == WQThumbnailNone) return;
+    static NSMutableDictionary<NSString *, NSMutableArray *> *waiting;
+    static NSMutableArray<NSArray *> *stack;   // [key, path, kind]
+    static BOOL busy;
+    static dispatch_queue_t queue;
+    static NSMutableSet<NSString *> *retried;
+    static NSMutableDictionary<NSString *, NSHashTable<UIViewController *> *> *owners;
+    static void (^pump)(void);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        waiting = [NSMutableDictionary new];
+        retried = [NSMutableSet new];
+        owners = [NSMutableDictionary new];
+        stack = [NSMutableArray new];
+        queue = dispatch_queue_create("wq.thumbnails", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+        pump = ^{
+            if (busy) return;
+            NSArray *job = nil;
+            while (stack.count && !job) {
+                job = stack.lastObject;
+                [stack removeLastObject];
+                BOOL shown = NO;
+                for (UIViewController *screen in owners[job[0]])
+                    if (screen.isViewLoaded && screen.view.window) { shown = YES; break; }
+                if (!shown) {
+                    // Its folder was left: nobody would see the picture.
+                    [waiting removeObjectForKey:job[0]];
+                    [owners removeObjectForKey:job[0]];
+                    [retried removeObject:job[0]];
+                    job = nil;
+                }
+            }
+            if (!job) return;
+            busy = YES;
+            NSString *key = job[0], *path = job[1];
+            WQThumbnailKind jobKind = (WQThumbnailKind)[job[2] integerValue];
+            dispatch_async(queue, ^{
+                UIImage *image;
+                BOOL readFailed = NO, gaveUp = NO;
+                @autoreleasepool { image = wq_thumbnail_make(path, jobKind, &readFailed, &gaveUp); }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    busy = NO;
+                    if (!image && readFailed && waiting[key] && ![retried containsObject:key]) {
+                        [retried addObject:key];
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            if (waiting[key]) { [stack insertObject:job atIndex:0]; pump(); }
+                        });
+                        pump();
+                        return;
+                    }
+                    [retried removeObject:key];
+                    // No picture is remembered only when the file was read
+                    // in time and still gave none.
+                    if (image || (!readFailed && !gaveUp)) [wq_thumbnail_cache() setObject:image ?: (id)NSNull.null forKey:key];
+                    NSArray *blocks = waiting[key];
+                    [waiting removeObjectForKey:key];
+                    [owners removeObjectForKey:key];
+                    if (image) for (void (^block)(void) in blocks) block();
+                    pump();
+                });
+            });
+        };
+    });
+    NSString *key = wq_thumbnail_key(item);
+    NSHashTable *screens = owners[key];
+    if (!screens) owners[key] = screens = [NSHashTable weakObjectsHashTable];
+    // One callback per screen and picture. In Icons view each arrival
+    // configures its whole row again, which asks again for every tile still
+    // waiting: appended each time, the callbacks doubled per tile (thousands
+    // of row refreshes for one row on a wide iPad).
+    BOOL asked = owner && [screens containsObject:owner];
+    if (owner) [screens addObject:owner];
+    NSMutableArray *blocks = waiting[key];
+    if (blocks) {
+        if (!asked) [blocks addObject:[arrived copy]];
+        // Wanted again: to the front of the line.
+        for (NSUInteger i = 0; i < stack.count; i++)
+            if ([stack[i][0] isEqualToString:key]) {
+                NSArray *job = stack[i];
+                [stack removeObjectAtIndex:i];
+                [stack addObject:job];
+                break;
+            }
+        return;
+    }
+    waiting[key] = [NSMutableArray arrayWithObject:[arrived copy]];
+    [stack addObject:@[key, item.path, @(kind)]];
+    while (stack.count > 120) {
+        NSString *dropped = stack.firstObject[0];
+        [waiting removeObjectForKey:dropped];
+        [owners removeObjectForKey:dropped];
+        [retried removeObject:dropped];
+        [stack removeObjectAtIndex:0];
+    }
+    pump();
+}
+
+// A list row's picture: the thumbnail when there is one, else `fallback`.
+// `reserve`: rows in a list that may show thumbnails keep their text lined
+// up whether or not a row has one.
+static void wq_list_row_image(UIListContentConfiguration *c, UIImage *thumbnail, UIImage *fallback, BOOL reserve)
+{
+    c.image = thumbnail ?: fallback;
+    if (thumbnail) {
+        c.imageProperties.maximumSize = CGSizeMake(36, 36);
+        c.imageProperties.cornerRadius = 4;
+    }
+    if (reserve) c.imageProperties.reservedLayoutSize = CGSizeMake(36, UIListContentImageStandardDimension);
+}
+
+#pragma mark - Deleting a selection (folders and search results)
+
+// Closes a progress window this view put up, and only that: dismissing from
+// self would also close an active search it sits on.
+static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
+{
+    UIViewController *presenter = hud.presentingViewController;
+    if (presenter && presenter.presentedViewController == hud) [presenter dismissViewControllerAnimated:YES completion:finish];
+    else finish();
+}
+
+// Which SQLite set a selected file belongs to: its folder and base name.
+static NSString *wq_sqlite_set_key(NSString *path)
+{
+    return [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:
+            wq_sqlite_family_base(path.lastPathComponent)].lowercaseString;
+}
+
+static void wq_delete_trees_flow(UIViewController *host, NSArray<NSString *> *paths, NSArray *identities, NSUInteger total,
+                                 void (^finished)(void))
+{
+    WQScanCancellation *cancellation = [WQScanCancellation new];
+    UIAlertController *hud = wq_alert_controller(@"Deleting…", @"Starting…", UIAlertControllerStyleAlert);
+    [hud addAction:wq_alert_action(@"Stop", UIAlertActionStyleCancel, ^(UIAlertAction *__unused a) { [cancellation cancel]; })];
+    [host presentViewController:hud animated:YES completion:nil];
+    dispatch_async(wq_io(), ^{
+        __block CFAbsoluteTime lastUpdate = 0;
+        __block NSUInteger done = 0;
+        NSString *error = nil;
+        BOOL ok = YES;
+        for (NSUInteger i = 0; i < paths.count; i++) {
+            NSString *path = paths[i];
+            NSUInteger before = done, deleted = 0;
+            NSString *e = nil;
+            ok = wq_delete_tree_expecting(path, wq_identity_at(identities, i), ^BOOL { return cancellation.isCancelled; }, ^(NSUInteger n) {
+                NSUInteger now = before + n;
+                CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+                if (t - lastUpdate < 0.2) return;
+                lastUpdate = t;
+                NSString *text = WQLocalizedFormat(@"%lu of %lu files", (unsigned long)now, (unsigned long)total);
+                dispatch_async(dispatch_get_main_queue(), ^{ hud.message = text; });
+            }, &deleted, NULL, &e);
+            done += deleted;
+            if (!ok) { error = e; break; }
+        }
+        BOOL stopped = cancellation.isCancelled;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            void (^finish)(void) = ^{
+                if (!ok && !stopped)
+                    wq_alert(host, @"Not everything was deleted",
+                             WQVerbatim(WQLocalizedFormat(@"%lu files were deleted (copies are in Backups), then:\n%@", (unsigned long)done, error ?: @"unknown error")));
+                // Stopped part-way: say what is already gone (review DR-55).
+                else if (stopped && done)
+                    wq_alert(host, @"Stopped",
+                             WQVerbatim(WQLocalizedFormat(@"Stopped after %lu files were deleted. Copies of deleted files are in Backups; the rest is still there.", (unsigned long)done)));
+                finished();
+            };
+            wq_dismiss_hud(hud, finish);
+        });
+    });
+}
+
+static char kWQCountingForDeleteKey;
+
+// Folders and everything in them (and any files among `paths`): counted
+// first, so the alert says how much goes, which of it is backed up (regular
+// files) and which is not (links, pipes, sockets), and whether the count is
+// complete. `identities` are the selected objects (NSNull when unknown).
+// `finished` runs after a delete, not after Cancel.
+static void wq_confirm_delete_folders_flow(UIViewController *host, NSArray<NSString *> *paths, NSArray *identities,
+                                           void (^finished)(void))
+{
+    if (wq_refuse_if_deleting_off(host)) return;
+    for (NSString *path in paths) {
+        if (wq_is_protected_folder(path)) {
+            wq_alert(host, @"Cannot delete", WQVerbatim(WQLocalizedFormat(@"%@\n\nThis folder holds an app's or the system's data and can't be deleted here.", path)));
+            return;
+        }
+    }
+    // Counting only reads. On the shared I/O queue a large folder held up
+    // every file open and tap until it was counted, with nothing to see, and
+    // a second Delete queued a second count.
+    if (objc_getAssociatedObject(host, &kWQCountingForDeleteKey)) return;
+    objc_setAssociatedObject(host, &kWQCountingForDeleteKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    static dispatch_queue_t countQueue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        countQueue = dispatch_queue_create("wqfiles.delete-count", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    });
+    dispatch_async(countQueue, ^{
+        static const NSUInteger kLimit = 1000000;
+        WQTreeCount total = { 0, 0, 0, WQTreeCountExact };
+        for (NSString *path in paths) {
+            if (total.regular + total.other >= kLimit) { total.state = MAX(total.state, WQTreeCountLimited); break; }
+            WQTreeCount count = wq_tree_count(path, kLimit - total.regular - total.other);
+            total.regular += count.regular; total.other += count.other; total.bytes += count.bytes;
+            total.state = MAX(total.state, count.state);   // Unreadable outranks Limited
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            objc_setAssociatedObject(host, &kWQCountingForDeleteKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            // The question belongs to the screen it was asked on: not shown
+            // once the user has moved on (it would be refused anyway).
+            // An active search is presented by the folder too; what counts is
+            // whether anything sits on the screen that would show the question.
+            UIViewController *covering = wq_presentation_host(host).presentedViewController;
+            if (!host.view.window || (covering && !covering.isBeingDismissed) ||
+                (host.navigationController && host.navigationController.topViewController != host)) {
+                wq_log(@"delete: the question for %lu item(s) was not asked; the folder is no longer in front", (unsigned long)paths.count);
+                return;
+            }
+            NSString *title = paths.count == 1 ? WQLocalizedFormat(@"Delete “%@”?", paths.firstObject.lastPathComponent)
+                                               : WQLocalizedFormat(@"Delete %lu items?", (unsigned long)paths.count);
+            NSMutableString *message = [WQLocalizedFormat(@"%lu files (%@) in total, including everything in the folders. Each file is copied to Backups first and can be restored from Recently Deleted.",
+                                                          (unsigned long)total.regular, wq_size_text(total.bytes)) mutableCopy];
+            if (total.other)
+                [message appendFormat:@"\n\n%@", WQLocalizedFormat(@"%lu links or special files (pipes, sockets) are removed without a backup and can't be restored.",
+                                                                    (unsigned long)total.other)];
+            if (total.state == WQTreeCountLimited)
+                [message appendFormat:@"\n\n%@", WQLocalizedFormat(@"Counting stopped at %lu items, so there may be more.", (unsigned long)kLimit)];
+            else if (total.state == WQTreeCountUnreadable)
+                [message appendFormat:@"\n\n%@", WQLocalized(@"Some folders or items could not be read, so these totals may be incomplete. Anything in them that is not a regular file is removed without a backup.")];
+            UIAlertController *alert = wq_alert_controller(title, nil, UIAlertControllerStyleAlert);
+            alert.message = message;
+            [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+            [alert addAction:wq_alert_action(@"Delete", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused a) {
+                wq_delete_trees_flow(host, paths, identities, total.regular + total.other, finished);
+            })];
+            [host presentViewController:alert animated:YES completion:nil];
+        });
+    });
+}
+
+// Delete for a multiple selection: folders go through the counted question
+// above; files alone get a short one. `leaveSelection` runs when the
+// selection is done with (folders: at once; files: on Delete), `finished`
+// after the delete.
+static void wq_confirm_delete_selection(UIViewController *host, NSArray<NSString *> *paths, NSArray *identities,
+                                        void (^leaveSelection)(void), void (^finished)(void))
+{
+    if (wq_refuse_if_deleting_off(host)) return;
+    if (!paths.count) return;
+    BOOL folders = NO, special = NO;
+    for (NSString *path in paths) {
+        struct stat st;
+        BOOL known = lstat(path.fileSystemRepresentation, &st) == 0 || wq_stat(path, &st);
+        if (known && S_ISDIR(st.st_mode)) folders = YES;
+        else if (known && !S_ISREG(st.st_mode)) special = YES;
+    }
+    if (folders) { leaveSelection(); wq_confirm_delete_folders_flow(host, paths, identities, finished); return; }
+    NSString *title = paths.count == 1 ? WQLocalizedFormat(@"Delete “%@”?", paths.firstObject.lastPathComponent)
+                                       : WQLocalizedFormat(@"Delete %lu items?", (unsigned long)paths.count);
+    // Links and special files have no backup; say so instead of promising one.
+    UIAlertController *alert = wq_alert_controller(title, special
+        ? @"Files are copied to Backups first. Links and special files (pipes, sockets) are removed without a backup and can't be restored."
+        : @"Files are copied to Backups first.", UIAlertControllerStyleAlert);
+    [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+    [alert addAction:wq_alert_action(@"Delete", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused a) {
+        leaveSelection();
+        dispatch_async(wq_io(), ^{
+            NSUInteger failed = 0;
+            NSString *first = nil;
+            // Each SQLite database before its -wal/-shm, which are skipped
+            // when the database itself was not deleted: the set stays whole.
+            NSMutableDictionary<NSString *, NSString *> *failedSets = [NSMutableDictionary new];
+            // A database takes its companions along (one backup unit):
+            // those that were selected too are done already.
+            NSMutableSet<NSString *> *takenAlong = [NSMutableSet new];
+            for (NSNumber *index in wq_sqlite_family_order(paths)) {
+                NSUInteger i = index.unsignedIntegerValue;
+                NSString *path = paths[i];
+                if ([takenAlong containsObject:path]) continue;
+                NSString *set = wq_sqlite_set_key(path);
+                NSString *e = failedSets[set] ? wq_sqlite_family_skipped_text(failedSets[set]) : nil;
+                NSArray<NSString *> *along = nil;
+                BOOL deleted = !e && wq_delete_set_expecting(path, wq_identity_at(identities, i), &along, &e);
+                [takenAlong addObjectsFromArray:along ?: @[]];
+                if (!deleted) {
+                    failed++;
+                    if (!failedSets[set]) failedSets[set] = path.lastPathComponent;
+                    if (!first) first = [NSString stringWithFormat:@"%@: %@", path.lastPathComponent, e ?: WQLocalized(@"failed")];
+                }
+            }
+            NSString *error = !failed ? nil : paths.count == 1 ? first
+                : WQLocalizedFormat(@"Items not deleted: %lu of %lu.\n\n%@", (unsigned long)failed, (unsigned long)paths.count, first);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (error) wq_alert(host, WQLocalizedNullable(@"Cannot delete"), error);
+                finished();
+            });
+        });
+    })];
+    [host presentViewController:alert animated:YES completion:nil];
+}
+
+@class WQGridTile;
+
+@protocol WQGridTileOwner <NSObject>
+- (void)gridTileTapped:(WQGridTile *)tile;
+- (nullable UIContextMenuConfiguration *)gridTileMenu:(WQGridTile *)tile;
+@end
+
+// One item in the Icons view: its picture, name and a short detail.
+@interface WQGridTile : UIView <UIContextMenuInteractionDelegate>
+@property (nonatomic) NSUInteger index;
+@property (nonatomic, weak) id<WQGridTileOwner> owner;
+@property (nonatomic, readonly) UIImageView *picture;
+@property (nonatomic, readonly) UILabel *name;
+@property (nonatomic, readonly) UILabel *detail;
+@property (nonatomic, readonly) UIImageView *check;
+@property (nonatomic) BOOL thumbnail;   // the picture is the file's content: fill the square
+@end
+
+@implementation WQGridTile
+
+- (instancetype)initWithFrame:(CGRect)frame
+{
+    if ((self = [super initWithFrame:frame])) {
+        _picture = [UIImageView new];
+        _picture.clipsToBounds = YES;
+        _picture.layer.cornerRadius = 8;
+        _picture.layer.cornerCurve = kCACornerCurveContinuous;
+        _name = [UILabel new];
+        _name.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        _name.numberOfLines = 2;
+        _name.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        _name.textAlignment = NSTextAlignmentCenter;
+        _detail = [UILabel new];
+        _detail.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption2];
+        _detail.textColor = UIColor.secondaryLabelColor;
+        _detail.textAlignment = NSTextAlignmentCenter;
+        _check = [UIImageView new];
+        _check.preferredSymbolConfiguration = [UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightSemibold];
+        _check.backgroundColor = UIColor.systemBackgroundColor;
+        _check.layer.cornerRadius = 12;
+        _check.clipsToBounds = YES;
+        for (UIView *view in @[_picture, _name, _detail, _check]) [self addSubview:view];
+        [self addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tapped)]];
+        [self addInteraction:[[UIContextMenuInteraction alloc] initWithDelegate:self]];
+        self.isAccessibilityElement = YES;
+        self.accessibilityTraits = UIAccessibilityTraitButton;
+    }
+    return self;
+}
+
+- (void)tapped
+{
+    [UIView animateWithDuration:0.08 animations:^{ self.alpha = 0.5; } completion:^(BOOL __unused finished) {
+        [UIView animateWithDuration:0.15 animations:^{ self.alpha = 1; }];
+    }];
+    [self.owner gridTileTapped:self];
+}
+
+- (UIContextMenuConfiguration *)contextMenuInteraction:(UIContextMenuInteraction *)interaction configurationForMenuAtLocation:(CGPoint)location
+{
+    return [self.owner gridTileMenu:self];
+}
+
+- (void)layoutSubviews
+{
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width;
+    CGFloat side = floor(w * 0.78);
+    CGRect square = CGRectMake(floor((w - side) / 2), 4, side, side);
+    if (self.thumbnail) {
+        _picture.frame = square;
+        _picture.contentMode = UIViewContentModeScaleAspectFill;
+    } else {
+        // Symbols and app icons sit smaller inside the same square.
+        CGFloat inner = floor(side * 0.72);
+        _picture.frame = CGRectInset(square, (side - inner) / 2, (side - inner) / 2);
+        _picture.contentMode = UIViewContentModeScaleAspectFit;
+    }
+    CGFloat y = CGRectGetMaxY(square) + 6;
+    CGFloat nameHeight = ceil(_name.font.lineHeight * 2);
+    CGSize fit = [_name sizeThatFits:CGSizeMake(w - 4, nameHeight)];
+    _name.frame = CGRectMake(2, y, w - 4, MIN(nameHeight, ceil(fit.height)));
+    _detail.frame = CGRectMake(2, CGRectGetMaxY(_name.frame) + 1, w - 4, ceil(_detail.font.lineHeight));
+    _check.frame = CGRectMake(CGRectGetMaxX(square) - 18, CGRectGetMinY(square) - 2, 24, 24);
+}
+
+// Height of a tile `width` wide, for the row.
++ (CGFloat)heightForWidth:(CGFloat)width
+{
+    CGFloat side = floor(width * 0.78);
+    return 4 + side + 6 + ceil([UIFont preferredFontForTextStyle:UIFontTextStyleFootnote].lineHeight * 2) + 1 +
+           ceil([UIFont preferredFontForTextStyle:UIFontTextStyleCaption2].lineHeight) + 10;
+}
+
+@end
+
+// A row of the Icons view: up to `columns` tiles side by side.
+@interface WQGridRowCell : UITableViewCell
+@property (nonatomic, readonly) NSMutableArray<WQGridTile *> *tiles;
+@property (nonatomic) CGFloat inset, gap;
+@end
+
+@implementation WQGridRowCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier
+{
+    if ((self = [super initWithStyle:style reuseIdentifier:reuseIdentifier])) {
+        _tiles = [NSMutableArray new];
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    return self;
+}
+
+- (void)useColumns:(NSUInteger)columns owner:(id<WQGridTileOwner>)owner
+{
+    while (_tiles.count < columns) {
+        WQGridTile *tile = [WQGridTile new];
+        tile.owner = owner;
+        [self.contentView addSubview:tile];
+        [_tiles addObject:tile];
+    }
+    while (_tiles.count > columns) {
+        [_tiles.lastObject removeFromSuperview];
+        [_tiles removeLastObject];
+    }
+    [self setNeedsLayout];
+}
+
+- (void)layoutSubviews
+{
+    [super layoutSubviews];
+    NSUInteger n = _tiles.count;
+    if (!n) return;
+    CGRect bounds = self.contentView.bounds;
+    CGFloat width = floor((bounds.size.width - 2 * _inset - (n - 1) * _gap) / n);
+    BOOL rtl = self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+    for (NSUInteger i = 0; i < n; i++) {
+        CGFloat x = _inset + i * (width + _gap);
+        if (rtl) x = bounds.size.width - x - width;
+        _tiles[i].frame = CGRectMake(x, 0, width, bounds.size.height);
+    }
+}
+
+@end
+
+// The Icons view's spacing: tiles at least kWQGridMinTile wide, three or more a row.
+static const CGFloat kWQGridInset = 12, kWQGridGap = 6, kWQGridMinTile = 96;
+
+// Copy to Folder: the items wait while the destination is opened, then Copy
+// Here (#112: several at once, from a folder's or a search's Select).
+static void wq_start_copy(UIViewController *host, NSArray<NSString *> *paths, NSArray *identities)
+{
+    if (!paths.count) return;
+    wq_set_move_paths(paths, identities, YES);
+    wq_alert(host, paths.count == 1 ? @"Copy to Folder…" : WQVerbatim(WQLocalizedFormat(@"Copy %lu items", (unsigned long)paths.count)),
+             @"Open the destination folder, then tap Copy Here.");
+}
+
+@interface WQFolderSearchViewController : UITableViewController <WQGridTileOwner>
 // `query` nil: the largest files under `path` instead of matching names.
 - (instancetype)initWithPath:(NSString *)path query:(nullable NSString *)query readOnly:(BOOL)readOnly;
 @end
+
+// Select → Share Names: the selected items as plain text, one per line, in
+// the order shown. The share sheet offers AirDrop, Messages, Copy and so on.
+static void wq_share_lines(UIViewController *host, NSArray<NSString *> *lines, UIBarButtonItem *sender)
+{
+    if (!lines.count) return;
+    NSString *text = [[lines componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
+    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[text] applicationActivities:nil];
+    share.popoverPresentationController.barButtonItem = sender;
+    [host presentViewController:share animated:YES completion:nil];
+}
+
+// How many names a search collects before it stops (#114); 0 is no limit.
+// The folders walked scale with it, so a higher limit also looks further.
+static NSString *const kWQSearchLimitPref = @"WQSearchResultLimit";
+static const NSUInteger kWQSearchLimitDefault = 1000;
+
+static NSUInteger wq_search_limit(void)
+{
+    id value = [NSUserDefaults.standardUserDefaults objectForKey:kWQSearchLimitPref];
+    if (![value isKindOfClass:NSNumber.class]) return kWQSearchLimitDefault;
+    NSInteger limit = [value integerValue];
+    return limit <= 0 ? 0 : (NSUInteger)limit;
+}
+
+static NSString *wq_search_limit_text(NSUInteger limit)
+{
+    if (!limit) return WQLocalized(@"No Limit");
+    return [NSNumberFormatter localizedStringFromNumber:@(limit) numberStyle:NSNumberFormatterDecimalStyle];
+}
 
 @implementation WQFolderSearchViewController {
     NSString *_root, *_query, *_status;
     BOOL _readOnly;
     NSArray<WQItem *> *_matches;
     WQScanCancellation *_cancellation;
+    // Select (#106): several results at once, for Move and Delete.
+    BOOL _selecting;
+    BOOL _changedSince;          // a Move or Delete started here; results may be gone
+    NSMutableOrderedSet<NSString *> *_selected;
+    NSUInteger _gridColumns;     // Icons (#112): tiles per row, worked out with every reload
+    BOOL _limited;               // the last search stopped at the Search Limit
 }
 
 - (instancetype)initWithPath:(NSString *)path query:(NSString *)query readOnly:(BOOL)readOnly
 {
-    if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) {
+    // Plain, like a folder: the Icons view's rows of tiles need the full width.
+    if ((self = [super initWithStyle:UITableViewStylePlain])) {
         _root = [path copy];
         _query = [query copy];
         _readOnly = readOnly;
@@ -1555,7 +2389,22 @@ static mode_t wq_permission_bit(NSInteger section, NSInteger row)
 - (void)viewDidLoad
 {
     [super viewDidLoad];
+    // List or Icons and Thumbnails follow the folders' setting (#112).
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(folderViewChanged) name:kWQFolderViewChanged object:nil];
+    self.tableView.separatorStyle = [self grid] ? UITableViewCellSeparatorStyleNone : UITableViewCellSeparatorStyleSingleLine;
+    [self startSearch];
+}
+
+// Also run again when the Search Limit changes (#114).
+- (void)startSearch
+{
+    if (_selecting) [self exitSelection];
+    // A new search (a new Search Limit) replaces the one under way.
+    [_cancellation cancel];
+    _matches = nil;
+    _limited = NO;
     _status = WQLocalized(@"Searching…");
+    self.navigationItem.rightBarButtonItems = nil;
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:WQLocalized(@"Stop")
         style:UIBarButtonItemStylePlain target:self action:@selector(stopSearch)];
     WQScanCancellation *cancellation = [WQScanCancellation new];
@@ -1567,14 +2416,18 @@ static mode_t wq_permission_bit(NSInteger section, NSInteger row)
     static dispatch_once_t once;
     dispatch_once(&once, ^{ searchQueue = dispatch_queue_create("nvdfiles.folder-search", DISPATCH_QUEUE_SERIAL); });
     dispatch_async(searchQueue, ^{
-        CFAbsoluteTime lastProgress = 0;
+        __block CFAbsoluteTime lastProgress = 0;
         NSMutableArray<NSString *> *pending = [NSMutableArray arrayWithObject:root];
         NSMutableArray<WQItem *> *matches = [NSMutableArray new];
-        NSUInteger visited = 0;
-        BOOL unreadable = NO, limited = NO;
+        __block NSUInteger visited = 0;
+        __block BOOL unreadable = NO, limited = NO;
         // Largest files: every regular file is a candidate; the top 100 are kept.
         BOOL largest = query == nil;
-        const NSUInteger entryLimit = largest ? 300000 : 100000, matchLimit = largest ? NSUIntegerMax : 1000, largestShown = 100;
+        // Largest Files keeps its top 100 whatever the limit; the limit only
+        // sets how far it looks.
+        const NSUInteger limit = wq_search_limit(), largestShown = 100;
+        const NSUInteger entryLimit = !limit ? NSUIntegerMax : (largest ? MAX((NSUInteger)300000, limit * 300) : MAX((NSUInteger)100000, limit * 100));
+        const NSUInteger matchLimit = largest || !limit ? NSUIntegerMax : limit;
         while (pending.count && !cancellation.isCancelled && !limited) {
             @autoreleasepool {
                 NSString *folder = pending.lastObject;
@@ -1584,11 +2437,11 @@ static mode_t wq_permission_bit(NSInteger section, NSInteger row)
                     unreadable = YES;
                     continue;
                 }
-                NSArray<NSString *> *names = wq_list(folder, NULL);
-                if (!names) unreadable = YES;
-                for (NSString *name in names) {
-                    if (cancellation.isCancelled) break;
-                    if (visited++ >= entryLimit || matches.count >= matchLimit) { limited = YES; break; }
+                // Entry by entry: Stop and the limit take effect inside a
+                // folder of 100,000 names, not only after it was listed.
+                BOOL listed = wq_list_each(folder, ^BOOL(NSString *name) {
+                    if (cancellation.isCancelled) return NO;
+                    if (visited++ >= entryLimit || matches.count >= matchLimit) { limited = YES; return NO; }
                     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
                     if (now - lastProgress > 0.3) {
                         lastProgress = now;
@@ -1598,7 +2451,7 @@ static mode_t wq_permission_bit(NSInteger section, NSInteger row)
                                                 (unsigned long)visited, (unsigned long)matches.count);
                         dispatch_async(dispatch_get_main_queue(), ^{
                             WQFolderSearchViewController *screen = weakSelf;
-                            if (!screen || !screen->_cancellation) return;
+                            if (!screen || screen->_cancellation != cancellation) return;
                             screen->_status = text;
                             [screen.tableView reloadData];
                         });
@@ -1606,48 +2459,64 @@ static mode_t wq_permission_bit(NSInteger section, NSInteger row)
                     @autoreleasepool {
                         NSString *path = [folder stringByAppendingPathComponent:name];
                         struct stat st;
-                        if (!wq_stat(path, &st)) { unreadable = YES; continue; }
+                        if (!wq_stat(path, &st)) { unreadable = YES; return YES; }
                         if (S_ISDIR(st.st_mode)) [pending addObject:path];
                         if (largest ? !S_ISREG(st.st_mode)
-                                    : (!(S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)) || ![name localizedStandardContainsString:query])) continue;
+                                    : (!(S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)) || ![name localizedStandardContainsString:query])) return YES;
                         WQItem *item = [WQItem new];
                         item.path = path;
                         item.name = name;
                         item.isDir = S_ISDIR(st.st_mode);
                         item.isRegular = S_ISREG(st.st_mode);
                         item.size = (unsigned long long)st.st_size;
+                        item.diskSize = wq_allocated_size(&st);
+                        item.modified = wq_date_for_timespec(st.st_mtimespec);   // as folders list it: one cached thumbnail
+                        item.created = [NSDate dateWithTimeIntervalSince1970:st.st_birthtimespec.tv_sec];
                         item.identity = wq_identity_for_stat(&st);
                         [matches addObject:item];
                         // Keep memory bounded: trim to the largest few now and then.
                         if (largest && matches.count >= largestShown * 20) {
                             [matches sortUsingComparator:^NSComparisonResult(WQItem *a, WQItem *b) {
-                                return a.size == b.size ? NSOrderedSame : (a.size > b.size ? NSOrderedAscending : NSOrderedDescending);
+                                return a.diskSize == b.diskSize ? NSOrderedSame : (a.diskSize > b.diskSize ? NSOrderedAscending : NSOrderedDescending);
                             }];
                             [matches removeObjectsInRange:NSMakeRange(largestShown, matches.count - largestShown)];
                         }
                     }
-                }
+                    return YES;
+                });
+                if (!listed) unreadable = YES;
             }
         }
-        [matches sortUsingComparator:^NSComparisonResult(WQItem *a, WQItem *b) {
-            if (largest && a.size != b.size) return a.size > b.size ? NSOrderedAscending : NSOrderedDescending;
-            NSComparisonResult order = [a.name localizedStandardCompare:b.name];
-            return order == NSOrderedSame ? [a.path localizedStandardCompare:b.path] : order;
-        }];
-        if (largest && matches.count > largestShown) [matches removeObjectsInRange:NSMakeRange(largestShown, matches.count - largestShown)];
+        // Sorted once, here: names found in the folders' order (#112);
+        // Largest Files by the space it frees (#110), which is what it is for.
+        NSArray<WQItem *> *sorted;
+        if (largest) {
+            [matches sortUsingComparator:^NSComparisonResult(WQItem *a, WQItem *b) {
+                if (a.diskSize != b.diskSize) return a.diskSize > b.diskSize ? NSOrderedAscending : NSOrderedDescending;
+                NSComparisonResult order = [a.name localizedStandardCompare:b.name];
+                return order == NSOrderedSame ? [a.path localizedStandardCompare:b.path] : order;
+            }];
+            if (matches.count > largestShown) [matches removeObjectsInRange:NSMakeRange(largestShown, matches.count - largestShown)];
+            sorted = matches;
+        } else {
+            sorted = wq_sorted_items(matches, NO);
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             WQFolderSearchViewController *screen = weakSelf;
-            if (!screen) return;
+            // A search that was replaced (a new Search Limit) says nothing.
+            if (!screen || screen->_cancellation != cancellation) return;
             screen->_cancellation = nil;
-            screen->_matches = matches;
+            screen->_matches = sorted;
             screen.navigationItem.rightBarButtonItem = nil;
+            screen->_limited = limited && !cancellation.isCancelled;
             if (cancellation.isCancelled) screen->_status = WQLocalized(@"Search stopped. Results may be incomplete.");
-            else if (limited) screen->_status = largest ? WQLocalized(@"Item limit reached: only part of the folder was measured. Try a smaller folder.")
-                                                        : WQLocalized(@"Search limit reached. Try a smaller folder or a more specific name.");
+            else if (limited) screen->_status = largest ? WQLocalized(@"Item limit reached: only part of the folder was measured. Choose a higher Search Limit in the ⋯ menu, or try a smaller folder.")
+                                                        : WQLocalized(@"Search limit reached. Choose a higher Search Limit in the ⋯ menu, or try a more specific name.");
             else if (unreadable) screen->_status = WQLocalized(@"Some items could not be searched.");
-            else if (largest) screen->_status = matches.count ? WQLocalizedFormat(@"The %lu largest of %lu items checked.", (unsigned long)matches.count, (unsigned long)visited)
+            else if (largest) screen->_status = sorted.count ? WQLocalizedFormat(@"The %lu largest of %lu items checked.", (unsigned long)sorted.count, (unsigned long)visited)
                                                               : WQLocalized(@"No files.");
-            else screen->_status = matches.count ? nil : WQLocalized(@"No matching names.");
+            else screen->_status = sorted.count ? nil : WQLocalized(@"No matching names.");
+            [screen updateSelectItems];
             [screen.tableView reloadData];
         });
     });
@@ -1659,6 +2528,122 @@ static mode_t wq_permission_bit(NSInteger section, NSInteger row)
     self.navigationItem.rightBarButtonItem.enabled = NO;
 }
 
+- (void)viewWillAppear:(BOOL)animated
+{
+    [super viewWillAppear:animated];
+    [self updateToolbar];
+    if (_changedSince && !_cancellation) [self dropVanishedMatches];
+    // The order may have been changed in a folder meanwhile.
+    if (_query && !_cancellation && _matches.count) [self resort];
+}
+
+#pragma mark List, Icons and order (#112)
+
+- (BOOL)grid
+{
+    return wq_folder_icons();
+}
+
+- (void)folderViewChanged
+{
+    self.tableView.separatorStyle = [self grid] ? UITableViewCellSeparatorStyleNone : UITableViewCellSeparatorStyleSingleLine;
+    [self.tableView reloadData];
+}
+
+- (void)resort
+{
+    _matches = wq_sorted_items(_matches, NO);
+    [self.tableView reloadData];
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator
+{
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    // Tiles per row follow the width.
+    [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> __unused context) {
+        if ([self grid]) [self.tableView reloadData];
+    }];
+}
+
+- (CGFloat)gridWidth
+{
+    UIEdgeInsets safe = self.tableView.safeAreaInsets;
+    return MAX(0, self.tableView.bounds.size.width - safe.left - safe.right);
+}
+
+- (NSUInteger)gridColumns
+{
+    CGFloat width = [self gridWidth];
+    NSUInteger n = (NSUInteger)floor((width - 2 * kWQGridInset + kWQGridGap) / (kWQGridMinTile + kWQGridGap));
+    return MAX((NSUInteger)3, n);
+}
+
+- (NSIndexPath *)indexPathForMatchIndex:(NSUInteger)index
+{
+    NSUInteger row = [self grid] ? index / MAX((NSUInteger)1, _gridColumns) : index;
+    return [NSIndexPath indexPathForRow:(NSInteger)row inSection:0];
+}
+
+// The ⋯ menu: List or Icons, Thumbnails, and for names found, Sort By, all
+// shared with the folders.
+- (UIBarButtonItem *)viewMenuItem
+{
+    __weak typeof(self) weakSelf = self;
+    UIDeferredMenuElement *view = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
+        BOOL icons = wq_folder_icons(), thumbnails = wq_thumbnails_on();
+        UIAction *list = [UIAction actionWithTitle:WQLocalized(@"List") image:[UIImage systemImageNamed:@"list.bullet"] identifier:nil
+                                           handler:^(UIAction *__unused a) { wq_set_folder_view(NO, thumbnails); }];
+        list.state = icons ? UIMenuElementStateOff : UIMenuElementStateOn;
+        UIAction *grid = [UIAction actionWithTitle:WQLocalized(@"Icons") image:[UIImage systemImageNamed:@"square.grid.2x2"] identifier:nil
+                                           handler:^(UIAction *__unused a) { wq_set_folder_view(YES, thumbnails); }];
+        grid.state = icons ? UIMenuElementStateOn : UIMenuElementStateOff;
+        UIAction *pictures = [UIAction actionWithTitle:WQLocalized(@"Thumbnails") image:[UIImage systemImageNamed:@"photo"] identifier:nil
+                                               handler:^(UIAction *__unused a) { wq_set_folder_view(icons, !thumbnails); }];
+        pictures.state = thumbnails ? UIMenuElementStateOn : UIMenuElementStateOff;
+        completion(@[[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[list, grid, pictures]]]);
+    }];
+    NSMutableArray<UIMenuElement *> *children = [NSMutableArray arrayWithObject:view];
+    if (_query) [children addObject:[UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
+        completion(@[wq_sort_menu(^{ [weakSelf resort]; })]);
+    }]];
+    [children addObject:[UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
+        completion(@[[weakSelf limitMenu]]);
+    }]];
+    UIBarButtonItem *item = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"]
+                                                              menu:[UIMenu menuWithChildren:children]];
+    item.accessibilityLabel = WQLocalizedNullable(@"More");
+    return item;
+}
+
+- (void)viewWillDisappear:(BOOL)animated
+{
+    [super viewWillDisappear:animated];
+    if (_selecting) [self exitSelection];
+}
+
+// Search Limit (#114): how many names to collect, and with it how far to
+// look; a new choice runs the search again.
+- (UIMenu *)limitMenu
+{
+    __weak typeof(self) weakSelf = self;
+    NSUInteger current = wq_search_limit();
+    NSMutableArray<UIMenuElement *> *choices = [NSMutableArray new];
+    for (NSNumber *value in @[@1000, @10000, @100000, @0]) {
+        NSUInteger limit = value.unsignedIntegerValue;
+        UIAction *choice = [UIAction actionWithTitle:wq_search_limit_text(limit) image:nil identifier:nil handler:^(UIAction *__unused a) {
+            if (limit == wq_search_limit()) return;
+            [NSUserDefaults.standardUserDefaults setInteger:(NSInteger)limit forKey:kWQSearchLimitPref];
+            [weakSelf startSearch];
+        }];
+        if (!limit) choice.subtitle = WQLocalized(@"Large folders can take a long time and a lot of memory.");
+        choice.state = limit == current ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [choices addObject:choice];
+    }
+    UIMenu *menu = [UIMenu menuWithTitle:WQLocalized(@"Search Limit") image:[UIImage systemImageNamed:@"gauge.with.needle"] identifier:nil options:0 children:choices];
+    menu.subtitle = wq_search_limit_text(current);
+    return menu;
+}
+
 - (void)viewDidDisappear:(BOOL)animated
 {
     [super viewDidDisappear:animated];
@@ -1666,9 +2651,226 @@ static mode_t wq_permission_bit(NSInteger section, NSInteger row)
         [_cancellation cancel];
 }
 
+#pragma mark Selection
+
+// Results can be moved or deleted only where the folder searched allows it.
+- (BOOL)offersSelection
+{
+    return !_readOnly && !_cancellation && _matches.count > 0;
+}
+
+- (void)updateSelectItems
+{
+    if (_cancellation) return;   // Stop is in its place while searching
+    if (_selecting) {
+        UIBarButtonItem *done = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Done") style:wq_primary_button_style()
+                                                                 target:self action:@selector(exitSelection)];
+        UIBarButtonItem *all = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"checkmark.circle"]
+                                                                style:UIBarButtonItemStylePlain target:self action:@selector(selectAll)];
+        all.accessibilityLabel = WQLocalizedNullable(@"Select All");
+        all.enabled = _selected.count < _matches.count;
+        self.navigationItem.rightBarButtonItems = @[done, all];
+    } else if ([self offersSelection]) {
+        self.navigationItem.rightBarButtonItems = @[[self viewMenuItem], [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Select")
+            style:UIBarButtonItemStylePlain target:self action:@selector(enterSelection)]];
+    } else {
+        // Also with nothing found when the limit stopped it, to raise it.
+        self.navigationItem.rightBarButtonItems = _matches.count || _limited ? @[[self viewMenuItem]] : nil;
+    }
+}
+
+- (void)updateToolbar
+{
+    if (_selecting) {
+        UIBarButtonItem *flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+        UIBarButtonItem *move = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"folder"]
+                                                                 style:UIBarButtonItemStylePlain target:self action:@selector(moveSelected)];
+        move.accessibilityLabel = WQLocalizedNullable(@"Move");
+        UIBarButtonItem *del = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"trash"]
+                                                                style:UIBarButtonItemStylePlain target:self action:@selector(deleteSelected)];
+        del.accessibilityLabel = WQLocalizedNullable(@"Delete");
+        del.tintColor = UIColor.systemRedColor;
+        // Results come from many folders, so their full paths.
+        UIBarButtonItem *names = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"list.bullet"]
+                                                                  style:UIBarButtonItemStylePlain target:self action:@selector(shareSelectedPaths:)];
+        names.accessibilityLabel = WQLocalizedNullable(@"Share Paths");
+        UIBarButtonItem *copy = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"doc.on.doc"]
+                                                                 style:UIBarButtonItemStylePlain target:self action:@selector(copySelected)];
+        copy.accessibilityLabel = WQLocalizedNullable(@"Copy");
+        move.enabled = copy.enabled = del.enabled = names.enabled = _selected.count > 0;
+        self.toolbarItems = wq_deleting_allowed() ? @[move, flex, copy, flex, names, flex, del] : @[move, flex, copy, flex, names];
+    } else {
+        self.toolbarItems = nil;
+    }
+    if (self.navigationController.topViewController == self)
+        [self.navigationController setToolbarHidden:!_selecting animated:YES];
+}
+
+- (void)updateSelectionTitle
+{
+    self.title = _selected.count
+        ? WQLocalizedFormat(@"%lu Selected", (unsigned long)_selected.count) : WQLocalized(@"Select Items");
+    [self updateSelectItems];
+    [self updateToolbar];
+}
+
+- (void)enterSelection
+{
+    if (![self offersSelection]) return;
+    _selecting = YES;
+    if (!_selected) _selected = [NSMutableOrderedSet new];
+    [_selected removeAllObjects];
+    [self updateSelectionTitle];
+    [self.tableView reloadData];
+}
+
+- (void)exitSelection
+{
+    if (!_selecting) return;
+    _selecting = NO;
+    [_selected removeAllObjects];
+    self.title = _query ?: WQLocalized(@"Largest Files");
+    [self updateSelectItems];
+    [self updateToolbar];
+    [self.tableView reloadData];
+}
+
+- (void)selectAll
+{
+    for (WQItem *item in _matches) [_selected addObject:item.path];
+    [self updateSelectionTitle];
+    [self.tableView reloadData];
+}
+
+// The selected results in list order, with the identity each had when found.
+- (NSArray<WQItem *> *)selectedMatches
+{
+    NSMutableArray<WQItem *> *items = [NSMutableArray new];
+    for (WQItem *item in _matches) if ([_selected containsObject:item.path]) [items addObject:item];
+    return items;
+}
+
+// A result inside another selected folder goes with that folder; listing it
+// again would delete or move it twice.
+static NSArray<WQItem *> *wq_outermost_items(NSArray<WQItem *> *items)
+{
+    // The selected folders, then each item's ancestors looked up in them:
+    // linear in the selection, not quadratic (Select All on 100,000 results).
+    NSMutableSet<NSString *> *folders = [NSMutableSet new];
+    for (WQItem *item in items) if (item.isDir) [folders addObject:item.path];
+    NSMutableArray<WQItem *> *kept = [NSMutableArray new];
+    for (WQItem *item in items) {
+        BOOL inside = NO;
+        if (folders.count) {
+            NSString *parent = item.path.stringByDeletingLastPathComponent;
+            while (parent.length > 1) {
+                if ([folders containsObject:parent]) { inside = YES; break; }
+                NSString *up = parent.stringByDeletingLastPathComponent;
+                if ([up isEqualToString:parent]) break;
+                parent = up;
+            }
+        }
+        if (!inside) [kept addObject:item];
+    }
+    return kept;
+}
+
+- (void)shareSelectedPaths:(UIBarButtonItem *)sender
+{
+    NSMutableArray<NSString *> *paths = [NSMutableArray new];
+    for (WQItem *item in [self selectedMatches]) [paths addObject:item.path];
+    wq_share_lines(self, paths, sender);
+}
+
+- (void)moveSelected
+{
+    NSArray<WQItem *> *items = wq_outermost_items([self selectedMatches]);
+    if (!items.count) return;
+    NSMutableArray *paths = [NSMutableArray new], *identities = [NSMutableArray new];
+    for (WQItem *item in items) {
+        [paths addObject:item.path];
+        [identities addObject:item.identity ?: (id)NSNull.null];
+    }
+    [self exitSelection];
+    _changedSince = YES;
+    wq_set_move_paths(paths, identities, NO);
+    wq_alert(self, paths.count == 1 ? @"Move" : WQVerbatim(WQLocalizedFormat(@"Move %lu items", (unsigned long)paths.count)),
+             @"Open the folder you want to move to, then tap Move Here at the bottom. Any app's folder works.");
+}
+
+// Copy (#112): like Move, the destination is picked by opening it.
+- (void)copySelected
+{
+    NSArray<WQItem *> *items = wq_outermost_items([self selectedMatches]);
+    if (!items.count) return;
+    NSMutableArray *paths = [NSMutableArray new], *identities = [NSMutableArray new];
+    for (WQItem *item in items) {
+        [paths addObject:item.path];
+        [identities addObject:item.identity ?: (id)NSNull.null];
+    }
+    [self exitSelection];
+    wq_start_copy(self, paths, identities);
+}
+
+- (void)deleteSelected
+{
+    NSArray<WQItem *> *items = wq_outermost_items([self selectedMatches]);
+    if (!items.count) return;
+    NSMutableArray *paths = [NSMutableArray new], *identities = [NSMutableArray new];
+    for (WQItem *item in items) {
+        [paths addObject:item.path];
+        [identities addObject:item.identity ?: (id)NSNull.null];
+    }
+    __weak typeof(self) weakSelf = self;
+    wq_confirm_delete_selection(self, paths, identities, ^{
+        WQFolderSearchViewController *screen = weakSelf;
+        if (!screen) return;
+        screen->_changedSince = YES;
+        [screen exitSelection];
+    }, ^{ [weakSelf dropVanishedMatches]; });
+}
+
+// After a Move or Delete: results that are no longer there (or were replaced)
+// leave the list.
+- (void)dropVanishedMatches
+{
+    NSArray<WQItem *> *matches = _matches;
+    if (!matches.count) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(wq_io(), ^{
+        NSMutableArray<WQItem *> *kept = [NSMutableArray new];
+        for (WQItem *item in matches) {
+            NSDictionary *now = wq_item_identity(item.path);
+            if (now && (!item.identity || [item.identity isEqualToDictionary:now])) [kept addObject:item];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            WQFolderSearchViewController *screen = weakSelf;
+            if (!screen || screen->_matches != matches) return;
+            screen->_changedSince = NO;
+            if (kept.count == matches.count) return;
+            screen->_matches = kept;
+            if (!kept.count) screen->_status = screen->_query ? WQLocalized(@"No matching names.") : WQLocalized(@"No files.");
+            [screen updateSelectItems];
+            [screen.tableView reloadData];
+        });
+    });
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
+    if ([self grid]) {
+        _gridColumns = [self gridColumns];
+        return (NSInteger)((_matches.count + _gridColumns - 1) / _gridColumns);
+    }
     return (NSInteger)_matches.count;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    if (![self grid]) return UITableViewAutomaticDimension;
+    NSUInteger n = MAX((NSUInteger)1, _gridColumns);
+    CGFloat tile = floor(([self gridWidth] - 2 * kWQGridInset - (n - 1) * kWQGridGap) / n);
+    return [WQGridTile heightForWidth:MAX(tile, 40)];
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
@@ -1676,29 +2878,185 @@ static mode_t wq_permission_bit(NSInteger section, NSInteger row)
     return _status;
 }
 
+// Where a result is, from the folder searched: "." for that folder itself.
+- (NSString *)folderTextFor:(WQItem *)item
+{
+    NSUInteger prefix = [_root hasSuffix:@"/"] ? _root.length : _root.length + 1;
+    NSString *relative = item.path.length > prefix ? [item.path substringFromIndex:prefix] : item.path;
+    NSString *folder = relative.stringByDeletingLastPathComponent;
+    return folder.length ? folder : @".";
+}
+
+- (UIImage *)thumbnailFor:(WQItem *)item
+{
+    if (!wq_thumbnails_on() || wq_thumbnail_kind(item) == WQThumbnailNone) return nil;
+    BOOL known = NO;
+    UIImage *thumbnail = wq_thumbnail_cached(item, &known);
+    if (!known) {
+        __weak typeof(self) weakSelf = self;
+        NSString *path = item.path;
+        wq_thumbnail_request(item, self, ^{ [weakSelf thumbnailArrivedFor:path]; });
+    }
+    return thumbnail;
+}
+
+- (void)configureTile:(WQGridTile *)tile item:(WQItem *)item
+{
+    tile.name.text = item.name;
+    tile.name.textColor = UIColor.labelColor;
+    tile.detail.text = item.isDir ? nil : wq_file_size_text(item);
+    UIImage *thumbnail = [self thumbnailFor:item];
+    tile.thumbnail = thumbnail != nil;
+    if (thumbnail) {
+        tile.picture.image = thumbnail;
+        tile.picture.backgroundColor = UIColor.secondarySystemFillColor;
+    } else {
+        tile.picture.image = [UIImage systemImageNamed:item.isDir ? @"folder.fill" : @"doc"
+            withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:56 weight:UIImageSymbolWeightLight]];
+        tile.picture.backgroundColor = nil;
+        tile.picture.tintColor = item.isDir ? nil : UIColor.secondaryLabelColor;
+    }
+    tile.picture.alpha = 1;
+    BOOL selected = _selecting && [_selected containsObject:item.path];
+    tile.check.hidden = !_selecting;
+    tile.check.image = [UIImage systemImageNamed:selected ? @"checkmark.circle.fill" : @"circle"];
+    tile.check.tintColor = selected ? nil : UIColor.secondaryLabelColor;
+    tile.accessibilityLabel = item.name;
+    NSString *kind = item.isDir ? WQLocalized(@"Folder") : wq_kind_text(item);
+    NSString *where = [self folderTextFor:item];
+    NSString *detail = tile.detail.text ? WQLocalizedFormat(@"%@ · %@", tile.detail.text, where) : where;
+    tile.accessibilityValue = kind ? WQLocalizedFormat(@"%@ · %@", kind, detail) : detail;
+    tile.accessibilityTraits = UIAccessibilityTraitButton | (selected ? UIAccessibilityTraitSelected : 0);
+    [tile setNeedsLayout];
+}
+
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
+    if ([self grid]) {
+        WQGridRowCell *row = [tableView dequeueReusableCellWithIdentifier:@"grid"]
+            ?: [[WQGridRowCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"grid"];
+        row.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
+        row.inset = kWQGridInset;
+        row.gap = kWQGridGap;
+        NSUInteger n = MAX((NSUInteger)1, _gridColumns);
+        [row useColumns:n owner:self];
+        for (NSUInteger column = 0; column < n; column++) {
+            NSUInteger index = (NSUInteger)indexPath.row * n + column;
+            WQGridTile *tile = row.tiles[column];
+            tile.index = index;
+            tile.hidden = index >= _matches.count;
+            if (!tile.hidden) [self configureTile:tile item:_matches[index]];
+        }
+        return row;
+    }
     WQItem *item = _matches[(NSUInteger)indexPath.row];
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"match"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"match"];
     cell.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
     UIListContentConfiguration *content = [UIListContentConfiguration subtitleCellConfiguration];
     content.text = item.name;
-    NSUInteger prefix = [_root hasSuffix:@"/"] ? _root.length : _root.length + 1;
-    NSString *relative = item.path.length > prefix ? [item.path substringFromIndex:prefix] : item.path;
-    content.secondaryText = _query ? relative
-        : [NSString stringWithFormat:@"%@ · %@", wq_size_text(item.size), relative.stringByDeletingLastPathComponent.length ? relative.stringByDeletingLastPathComponent : @"."];
-    content.secondaryTextProperties.numberOfLines = 2;
-    content.image = [UIImage systemImageNamed:item.isDir ? @"folder" : @"doc"];
+    // As a folder shows it (#112): size, kind and date; then where it is.
+    NSString *date = wq_folder_date_text(wq_sort_key() == WQSortCreated ? item.created : item.modified);
+    NSString *kind = wq_kind_text(item);
+    NSString *detail = item.isDir ? date : WQLocalizedFormat(@"%@ · %@", wq_file_size_text(item),
+                                                            kind ? WQLocalizedFormat(@"%@ · %@", kind, date) : date);
+    content.secondaryText = WQLocalizedFormat(@"%@\n%@", detail, [self folderTextFor:item]);
+    content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+    content.secondaryTextProperties.numberOfLines = 3;
+    content.secondaryTextProperties.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    wq_list_row_image(content, [self thumbnailFor:item], [UIImage systemImageNamed:item.isDir ? @"folder.fill" : @"doc"], wq_thumbnails_on());
     cell.contentConfiguration = content;
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.accessoryType = _selecting
+        ? ([_selected containsObject:item.path] ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone)
+        : (item.isDir ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone);
     return cell;
+}
+
+- (void)thumbnailArrivedFor:(NSString *)path
+{
+    NSUInteger index = [_matches indexOfObjectPassingTest:^BOOL(WQItem *item, NSUInteger __unused i, BOOL *__unused stop) {
+        return [item.path isEqualToString:path];
+    }];
+    if (index == NSNotFound) return;
+    // Also a row whose cell is prepared but not yet on screen (see the
+    // folder screen's thumbnailArrivedFor:); a no-op for a row without one.
+    NSIndexPath *indexPath = [self indexPathForMatchIndex:index];
+    if (indexPath.section < self.tableView.numberOfSections &&
+        indexPath.row < [self.tableView numberOfRowsInSection:indexPath.section])
+        [self.tableView reconfigureRowsAtIndexPaths:@[indexPath]];
+}
+
+- (void)gridTileTapped:(WQGridTile *)tile
+{
+    if (![self grid] || tile.index >= _matches.count) return;
+    [self activateMatchAtIndex:tile.index];
+}
+
+- (UIContextMenuConfiguration *)gridTileMenu:(WQGridTile *)tile
+{
+    if (![self grid] || tile.index >= _matches.count) return nil;
+    return [self menuForMatch:_matches[tile.index] source:tile];
+}
+
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
+    contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath point:(CGPoint __unused)point
+{
+    if ([self grid] || (NSUInteger)indexPath.row >= _matches.count) return nil;   // tiles have their own menus
+    return [self menuForMatch:_matches[(NSUInteger)indexPath.row] source:[tableView cellForRowAtIndexPath:indexPath]];
+}
+
+// Long-press on a result (#114): Show in Folder opens the folder it is in,
+// scrolled to it; Share and Copy Path as in a folder.
+- (UIContextMenuConfiguration *)menuForMatch:(WQItem *)item source:(UIView *)source
+{
+    if (_selecting) return nil;
+    __weak typeof(self) weakSelf = self;
+    __weak UIView *weakSource = source;
+    BOOL readOnly = _readOnly;
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
+                                                    actionProvider:^UIMenu *(NSArray<UIMenuElement *> *__unused suggested) {
+        NSMutableArray<UIMenuElement *> *actions = [NSMutableArray new];
+        [actions addObject:[UIAction actionWithTitle:WQLocalized(@"Show in Folder") image:[UIImage systemImageNamed:@"folder"]
+                                          identifier:nil handler:^(UIAction *__unused a) {
+            NSString *parent = item.path.stringByDeletingLastPathComponent;
+            WQDirViewController *folder = [[WQDirViewController alloc] initWithPath:parent
+                                                                               title:parent.lastPathComponent.length ? parent.lastPathComponent : @"/"];
+            folder.readOnly = readOnly;
+            folder.revealName = item.name;
+            [weakSelf.navigationController pushViewController:folder animated:YES];
+        }]];
+        if (!item.isDir && item.isRegular && !item.isLink) {
+            [actions addObject:[UIAction actionWithTitle:WQLocalizedNullable(@"Share") image:[UIImage systemImageNamed:@"square.and.arrow.up"]
+                                              identifier:nil handler:^(UIAction *__unused a) {
+                if (weakSelf) wq_share(weakSelf, item.path, weakSource);
+            }]];
+        }
+        [actions addObject:[UIAction actionWithTitle:WQLocalizedNullable(@"Copy Path") image:[UIImage systemImageNamed:@"doc.on.doc"]
+                                          identifier:nil handler:^(UIAction *__unused a) {
+            UIPasteboard.generalPasteboard.string = item.path;
+        }]];
+        return [UIMenu menuWithTitle:WQVerbatim(item.name) children:actions];
+    }];
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    WQItem *item = _matches[(NSUInteger)indexPath.row];
+    [tableView deselectRowAtIndexPath:indexPath animated:!_selecting];
+    if ([self grid]) return;   // tiles take their own taps
+    [self activateMatchAtIndex:(NSUInteger)indexPath.row];
+}
+
+- (void)activateMatchAtIndex:(NSUInteger)index
+{
+    if (index >= _matches.count) return;
+    WQItem *item = _matches[index];
+    if (_selecting) {
+        if ([_selected containsObject:item.path]) [_selected removeObject:item.path];
+        else [_selected addObject:item.path];
+        [self.tableView reloadRowsAtIndexPaths:@[[self indexPathForMatchIndex:index]] withRowAnimation:UITableViewRowAnimationNone];
+        [self updateSelectionTitle];
+        return;
+    }
     dispatch_async(wq_io(), ^{
         BOOL current = [item.identity isEqualToDictionary:wq_item_identity(item.path)];
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1786,7 +3144,10 @@ static mode_t wq_permission_bit(NSInteger section, NSInteger row)
             strongSelf->_result = result;
             strongSelf->_log = log;
             strongSelf->_failed = result == nil;
-            strongSelf->_status = result ? (result.capped ? WQLocalized(@"The result was shortened to the inspector limits.") : nil) : error;
+            strongSelf->_status = !result ? error
+                : result.capped ? WQLocalized(@"The result was shortened to the inspector limits.")
+                : result.inputCut ? WQLocalized(@"The property list was too large to pass to the script whole; it saw part of it.")
+                : nil;
             if (result.title.length) strongSelf.title = WQVerbatim(result.title);
             strongSelf.navigationItem.rightBarButtonItem.enabled = result != nil;
             [strongSelf.tableView reloadData];
@@ -1907,7 +3268,7 @@ static void wq_toggle_cache_cleaner_target(UIViewController *host, NSString *pat
     NSDictionary *existing = wq_cache_custom_target_for_path(path);
     if (existing) {
         wq_cache_custom_target_remove(existing[@"bundle"], relative);
-        wq_alert(host, @"Removed from Cache Cleaner", WQLocalizedFormat(@"%@ is no longer offered in the Cache Cleaner. Nothing was deleted.", WQVerbatim(path.lastPathComponent)));
+        wq_alert(host, @"Removed from Cache Cleaner", WQVerbatim(WQLocalizedFormat(@"%@ is no longer offered in the Cache Cleaner. Nothing was deleted.", WQVerbatim(path.lastPathComponent))));
         return;
     }
     __weak UIViewController *weakHost = host;
@@ -1918,7 +3279,17 @@ static void wq_toggle_cache_cleaner_target(UIViewController *host, NSString *pat
             UIViewController *h = weakHost;
             if (!h) return;
             if (!bundle.length) {
-                wq_alert(h, @"Not Added", WQLocalized(@"The app this folder belongs to can't be identified, so it can't be added."));
+                wq_alert(h, @"Not Added", @"The app this folder belongs to can't be identified, so it can't be added.");
+                return;
+            }
+            // Inside the app's caches or tmp, or overlapping one of its
+            // targets: it would be counted and cleaned twice (review de650ed).
+            BOOL builtIn = NO;
+            NSString *overlap = wq_cache_custom_target_overlap(bundle, relative, &builtIn);
+            if (overlap) {
+                wq_alert(h, @"Not Added", WQVerbatim(builtIn
+                    ? WQLocalizedFormat(@"“%@” is inside %@, which the Cache Cleaner already empties for every app.", WQVerbatim(path.lastPathComponent), overlap)
+                    : WQLocalizedFormat(@"“%@” overlaps %@, which is already in the Cache Cleaner for %@. Remove that one first to add this one.", WQVerbatim(path.lastPathComponent), overlap, WQVerbatim(app))));
                 return;
             }
             NSString *what = isDir
@@ -1951,7 +3322,7 @@ static NSString *wq_inspectors_summary(void)
     return n ? [NSNumberFormatter localizedStringFromNumber:@(n) numberStyle:NSNumberFormatterDecimalStyle] : WQLocalized(@"None");
 }
 
-// A .zip opened with WQ Files (share sheet, Files app): installed as an
+// A .zip opened with NVD Files (share sheet, Files app): installed as an
 // inspector when it holds one, otherwise explained.
 static void wq_install_inspector_url(UIViewController *host, NSURL *url)
 {
@@ -2019,17 +3390,26 @@ static void wq_open_custom_inspector(UIViewController *host, NSString *path, UIV
     [host presentViewController:sheet animated:YES completion:nil];
 }
 
-@interface WQDirViewController ()
+// The folder's search field: This Folder filters the list as you type;
+// Subfolders (#112) searches everything below on Search. Remembered.
+static NSString *const kWQSearchSubfoldersPref = @"WQSearchSubfolders";
+
+@interface WQDirViewController () <WQGridTileOwner, UISearchBarDelegate>
 - (BOOL)wq_wantsToolbar;
+- (NSDictionary *)wq_windowFolder;
 @end
+
 
 @implementation WQDirViewController {
     NSString *_path;
     NSArray<WQItem *> *_all;     // everything in the folder
+    NSArray<WQItem *> *_sortedAll;   // _all in display order; nil when the order has to be worked out again
+    NSInteger _sortedBy;             // the sort settings _sortedAll was made with
     // Per listing, not per tap, cell or keystroke: both read the disk.
     NSArray<NSString *> *_backupUnitPaths;   // deletable backup units among _items
     NSArray<WQItem *> *_backupUnitsFor;      // the _items they were computed for
     NSSet<NSString *> *_backedUpIDs;         // apps with a backup (Backed Up filter); nil = not read yet
+    BOOL _readingBackedUp;
     BOOL _allEnumerated;         // _all came from container enumeration (the folder itself can't be listed)
     BOOL _recordedRecent;        // added to Recent when it first appeared
     NSArray<WQItem *> *_items;   // what the search lets through (shown)
@@ -2068,6 +3448,22 @@ static void wq_open_custom_inspector(UIViewController *host, NSString *path, UIV
     WQScanCancellation *_sizeCancellation;   // Show Folder Sizes
     WQVisibleFolders *_visibleFolders;
     BOOL _reloadKeepsSizes;                  // opening or returning: cached sizes stay
+    NSUInteger _gridColumns;                 // Icons view: tiles per row the table was built with
+    BOOL _mayHaveThumbnails;                 // some item shown is a picture or video
+}
+
+static NSString *wq_builtin_title_key(NSString *path, NSString *title);
+
+// The folder as a window keeps it (WQWindows): reopened with the same title.
+// A built-in place (its path and its translated name) is saved by its key,
+// so it is shown in the language of the day (review of build 142, A2).
+- (NSDictionary *)wq_windowFolder
+{
+    NSString *title = _baseTitle ?: _path.lastPathComponent;
+    NSMutableDictionary *folder = [@{ @"path": _path, @"title": title, @"readOnly": @(self.readOnly) } mutableCopy];
+    NSString *key = wq_builtin_title_key(_path, title);
+    if (key) folder[@"titleKey"] = key;
+    return folder;
 }
 
 - (instancetype)initWithPath:(NSString *)path title:(NSString *)title
@@ -2097,10 +3493,213 @@ static void wq_open_custom_inspector(UIViewController *host, NSString *path, UIV
 
 - (void)storeIconsChanged:(NSNotification *)note { (void)note; wq_reload_visible_rows(self.tableView); }
 
+#pragma mark List and Icons (#106)
+
+// The Icons view: items in rows of tiles. Not for the error message.
+- (BOOL)grid
+{
+    return wq_folder_icons() && !_error;
+}
+
+- (CGFloat)gridWidth
+{
+    UIEdgeInsets safe = self.tableView.safeAreaInsets;
+    return MAX(0, self.tableView.bounds.size.width - safe.left - safe.right);
+}
+
+- (NSUInteger)gridColumnsForWidth:(CGFloat)width
+{
+    NSUInteger n = (NSUInteger)floor((width - 2 * kWQGridInset + kWQGridGap) / (kWQGridMinTile + kWQGridGap));
+    return MAX((NSUInteger)3, n);
+}
+
+- (CGFloat)gridRowHeight
+{
+    NSUInteger n = MAX((NSUInteger)1, _gridColumns);
+    CGFloat tile = floor(([self gridWidth] - 2 * kWQGridInset - (n - 1) * kWQGridGap) / n);
+    return [WQGridTile heightForWidth:MAX(tile, 40)];
+}
+
+- (NSIndexPath *)indexPathForItemIndex:(NSUInteger)index
+{
+    NSUInteger row = [self grid] ? index / MAX((NSUInteger)1, _gridColumns) : index;
+    return [NSIndexPath indexPathForRow:(NSInteger)row inSection:0];
+}
+
+// The items in the rows on screen.
+- (NSIndexSet *)visibleItemIndexes
+{
+    NSMutableIndexSet *indexes = [NSMutableIndexSet new];
+    BOOL grid = [self grid];
+    NSUInteger n = MAX((NSUInteger)1, _gridColumns);
+    for (NSIndexPath *indexPath in self.tableView.indexPathsForVisibleRows) {
+        NSUInteger first = grid ? (NSUInteger)indexPath.row * n : (NSUInteger)indexPath.row;
+        NSUInteger count = grid ? n : 1;
+        for (NSUInteger i = first; i < first + count && i < _items.count; i++) [indexes addIndex:i];
+    }
+    return indexes;
+}
+
+// Show in Folder (#114): scroll to the item a search result named and
+// highlight it for a moment. Once: a later refresh leaves the list alone.
+- (void)revealPendingItem
+{
+    NSString *name = self.revealName;
+    if (!name.length) return;
+    self.revealName = nil;
+    NSUInteger index = [_items indexOfObjectPassingTest:^BOOL(WQItem *item, NSUInteger __unused i, BOOL *__unused stop) {
+        return [item.name isEqualToString:name];
+    }];
+    if (index == NSNotFound) return;
+    NSIndexPath *indexPath = [self indexPathForItemIndex:index];
+    if (indexPath.row >= [self.tableView numberOfRowsInSection:0]) return;
+    [self.tableView layoutIfNeeded];
+    [self.tableView scrollToRowAtIndexPath:indexPath atScrollPosition:UITableViewScrollPositionMiddle animated:NO];
+    UIView *view = [self viewForItemPath:_items[index].path];
+    if (!view) return;
+    UIView *flash = [[UIView alloc] initWithFrame:view.bounds];
+    flash.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    flash.userInteractionEnabled = NO;
+    flash.backgroundColor = [self.view.tintColor colorWithAlphaComponent:0.25];
+    flash.layer.cornerRadius = [view isKindOfClass:WQGridTile.class] ? 12 : 0;
+    [view addSubview:flash];
+    [UIView animateWithDuration:0.6 delay:1.2 options:UIViewAnimationOptionCurveEaseOut
+                     animations:^{ flash.alpha = 0; } completion:^(BOOL __unused finished) { [flash removeFromSuperview]; }];
+}
+
+- (void)reloadItemAtIndex:(NSUInteger)index
+{
+    NSIndexPath *indexPath = [self indexPathForItemIndex:index];
+    if (indexPath.row < [self.tableView numberOfRowsInSection:0])
+        [self.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+}
+
+// The row, or in Icons the tile, showing `path`: where menus and share
+// sheets point from.
+- (UIView *)viewForItemPath:(NSString *)path
+{
+    NSUInteger index = [_items indexOfObjectPassingTest:^BOOL(WQItem *item, NSUInteger __unused i, BOOL *__unused stop) {
+        return [item.path isEqualToString:path];
+    }];
+    if (index == NSNotFound) return nil;
+    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:[self indexPathForItemIndex:index]];
+    if ([cell isKindOfClass:WQGridRowCell.class])
+        for (WQGridTile *tile in ((WQGridRowCell *)cell).tiles) if (tile.index == index && !tile.hidden) return tile;
+    return cell;
+}
+
+- (void)folderViewChanged
+{
+    self.tableView.separatorStyle = [self grid] ? UITableViewCellSeparatorStyleNone : UITableViewCellSeparatorStyleSingleLine;
+    // Thumbnails switched on: whether rows keep room for a picture is
+    // worked out with the filter (and reloads the list).
+    [self applyFilter];
+    [self.tableView reloadSectionIndexTitles];
+}
+
+// Thumbnails: the cached picture, or nil for now; the row is redrawn when
+// it's made.
+- (UIImage *)thumbnailForItem:(WQItem *)item
+{
+    if (!wq_thumbnails_on() || wq_thumbnail_kind(item) == WQThumbnailNone) return nil;
+    BOOL known = NO;
+    UIImage *image = wq_thumbnail_cached(item, &known);
+    if (!known) {
+        __weak typeof(self) weakSelf = self;
+        NSString *path = item.path;
+        wq_thumbnail_request(item, self, ^{ [weakSelf thumbnailArrivedFor:path]; });
+    }
+    return image;
+}
+
+// Not only the rows on screen: the table prepares the cells of the next
+// rows before they scroll in (isPrefetchingEnabled), and a small picture is
+// often made before its row counts as visible. That row then scrolled in
+// without its picture, although it was cached (#118: the same ten or so
+// items below the first screen, every time). Reconfiguring is a no-op for a
+// row without a cell, so the window around the screen is simply asked.
+- (void)thumbnailArrivedFor:(NSString *)path
+{
+    NSArray<NSIndexPath *> *visible = self.tableView.indexPathsForVisibleRows;
+    if (!visible.count) return;
+    NSInteger rows = [self.tableView numberOfRowsInSection:0];
+    NSUInteger n = [self grid] ? MAX((NSUInteger)1, _gridColumns) : 1;
+    NSInteger firstRow = NSIntegerMax, lastRow = -1;
+    for (NSIndexPath *indexPath in visible) {
+        if (indexPath.section != 0) continue;
+        firstRow = MIN(firstRow, indexPath.row);
+        lastRow = MAX(lastRow, indexPath.row);
+    }
+    if (lastRow < 0) return;
+    const NSInteger kPrepared = 24;   // rows either side the table may have prepared
+    NSUInteger first = (NSUInteger)MAX((NSInteger)0, firstRow - kPrepared) * n;
+    NSUInteger end = MIN(_items.count, (NSUInteger)MIN(rows, lastRow + kPrepared + 1) * n);
+    for (NSUInteger i = first; i < end; i++) {
+        if (![_items[i].path isEqualToString:path]) continue;
+        [self.tableView reconfigureRowsAtIndexPaths:@[[self indexPathForItemIndex:i]]];
+        return;
+    }
+}
+
+- (void)configureTile:(WQGridTile *)tile item:(WQItem *)item
+{
+    tile.name.text = item.label ?: item.name;
+    tile.name.textColor = item.unreadable ? UIColor.tertiaryLabelColor : UIColor.labelColor;
+    NSString *detail = nil;
+    if (!item.isDir) detail = wq_file_size_text(item);
+    else if (item.folderSize >= 0 && wq_show_folder_sizes() && item.childCount != 0)
+        detail = [(item.folderSizeLimited ? @"≥ " : @"") stringByAppendingString:wq_size_text((unsigned long long)item.folderSize)];
+    else if (item.childCount == 0) detail = WQLocalized(@"Empty");
+    else if (item.childCount > 0)
+        detail = item.childCount == 1 ? WQLocalizedFormat(@"%ld item", (long)item.childCount)
+                                      : WQLocalizedFormat(@"%ld items", (long)item.childCount);
+    tile.detail.text = detail;
+    UIImage *thumbnail = [self thumbnailForItem:item];
+    UIImage *appIcon = item.bundleID ? wq_app_icon(item.bundleID) : nil;
+    tile.thumbnail = thumbnail != nil;
+    if (thumbnail || appIcon) {
+        tile.picture.image = thumbnail ?: appIcon;
+        tile.picture.backgroundColor = thumbnail ? UIColor.secondarySystemFillColor : nil;
+    } else {
+        NSString *symbol = item.unreadable ? (item.isDir ? @"lock.fill" : @"lock.doc")
+                         : item.isDir ? @"folder.fill" : item.isLink ? @"link" : @"doc";
+        tile.picture.image = [UIImage systemImageNamed:symbol
+            withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:56 weight:UIImageSymbolWeightLight]];
+        tile.picture.backgroundColor = nil;
+        tile.picture.tintColor = item.unreadable ? UIColor.tertiaryLabelColor : item.isDir ? nil : UIColor.secondaryLabelColor;
+    }
+    tile.picture.alpha = item.unreadable ? 0.5 : 1;
+    BOOL selectable = _selectingFiles || (_selectingBackups && wq_backup_unit_deletable(item.path));
+    BOOL selected = (_selectingFiles && [_selectedFiles containsObject:item.path]) ||
+                    (_selectingBackups && [_selectedBackups containsObject:item.path]);
+    tile.check.hidden = !selectable;
+    tile.check.image = [UIImage systemImageNamed:selected ? @"checkmark.circle.fill" : @"circle"];
+    tile.check.tintColor = selected ? nil : UIColor.secondaryLabelColor;
+    tile.accessibilityLabel = tile.name.text;
+    NSString *kind = item.isDir ? WQLocalized(@"Folder") : wq_kind_text(item);
+    tile.accessibilityValue = kind && detail ? WQLocalizedFormat(@"%@ · %@", kind, detail) : kind ?: detail;
+    tile.accessibilityTraits = UIAccessibilityTraitButton | (selected ? UIAccessibilityTraitSelected : 0);
+    [tile setNeedsLayout];
+}
+
+- (void)gridTileTapped:(WQGridTile *)tile
+{
+    if (![self grid] || tile.index >= _items.count) return;
+    [self activateItemAtIndex:tile.index];
+}
+
+- (UIContextMenuConfiguration *)gridTileMenu:(WQGridTile *)tile
+{
+    if (![self grid] || _selectingBackups || _selectingFiles || tile.index >= _items.count) return nil;
+    return [self menuConfigurationForItem:_items[tile.index]];
+}
+
 - (void)viewDidLoad
 {
     [super viewDidLoad];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(storeIconsChanged:) name:WQStoreIconsChangedNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(folderViewChanged) name:kWQFolderViewChanged object:nil];
+    if (wq_folder_icons()) self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
     if (wq_prism_enabled()) {
         wq_prism_install_background(self);
         self.tableView.backgroundColor = [UIColor clearColor];
@@ -2147,32 +3746,23 @@ static void wq_open_custom_inspector(UIViewController *host, NSString *path, UIV
             [folder.navigationController pushViewController:largest animated:YES];
         }]];
     }
+    // List or Icons, and Thumbnails (#106), for every folder.
+    [menuItems addObject:[UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
+        BOOL icons = wq_folder_icons(), thumbnails = wq_thumbnails_on();
+        UIAction *list = [UIAction actionWithTitle:WQLocalized(@"List") image:[UIImage systemImageNamed:@"list.bullet"] identifier:nil
+                                           handler:^(UIAction *__unused a) { wq_set_folder_view(NO, thumbnails); }];
+        list.state = icons ? UIMenuElementStateOff : UIMenuElementStateOn;
+        UIAction *grid = [UIAction actionWithTitle:WQLocalized(@"Icons") image:[UIImage systemImageNamed:@"square.grid.2x2"] identifier:nil
+                                           handler:^(UIAction *__unused a) { wq_set_folder_view(YES, thumbnails); }];
+        grid.state = icons ? UIMenuElementStateOn : UIMenuElementStateOff;
+        UIAction *pictures = [UIAction actionWithTitle:WQLocalized(@"Thumbnails") image:[UIImage systemImageNamed:@"photo"] identifier:nil
+                                               handler:^(UIAction *__unused a) { wq_set_folder_view(icons, !thumbnails); }];
+        pictures.state = thumbnails ? UIMenuElementStateOn : UIMenuElementStateOff;
+        completion(@[[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[list, grid, pictures]]]);
+    }]];
     // Built when the menu opens, so the checkmarks show the current order.
     [menuItems addObject:[UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
-        WQSortKey current = wq_sort_key();
-        BOOL ascending = wq_sort_ascending();
-        NSMutableArray *sortActions = [NSMutableArray new];
-        NSArray *titles = @[@"Name", @"Date Modified", @"Date Created", @"Size"];
-        for (NSInteger key = WQSortName; key <= WQSortSize; key++) {
-            UIAction *action = [UIAction actionWithTitle:WQLocalizedNullable(titles[(NSUInteger)key]) image:nil identifier:nil handler:^(UIAction *__unused a) {
-                wq_choose_sort((WQSortKey)key);
-                [weakSelf resortAfterChange];
-            }];
-            if (key == current) {
-                action.state = UIMenuElementStateOn;
-                action.subtitle = wq_sort_direction_text((WQSortKey)key, ascending);
-            }
-            [sortActions addObject:action];
-        }
-        UIAction *folders = [UIAction actionWithTitle:WQLocalizedNullable(@"Folders on Top") image:nil identifier:nil handler:^(UIAction *__unused a) {
-            [NSUserDefaults.standardUserDefaults setBool:!wq_folders_first() forKey:kWQFoldersFirstPref];
-            [weakSelf resortAfterChange];
-        }];
-        folders.state = wq_folders_first() ? UIMenuElementStateOn : UIMenuElementStateOff;
-        UIMenu *order = [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[folders]];
-        UIMenu *sort = [UIMenu menuWithTitle:WQLocalizedNullable(@"Sort By") image:[UIImage systemImageNamed:@"arrow.up.arrow.down"] identifier:nil options:0
-                                    children:[sortActions arrayByAddingObject:order]];
-        sort.subtitle = WQLocalizedFormat(@"%@, %@", WQLocalizedNullable(titles[(NSUInteger)current]), wq_sort_direction_text(current, ascending));
+        UIMenu *sort = wq_sort_menu(^{ [weakSelf resortAfterChange]; });
         WQDirViewController *strongSelf = weakSelf;
         if (!strongSelf || !strongSelf->_labels) { completion(@[sort]); return; }
         // Container lists filter like Apps (issue #44).
@@ -2211,8 +3801,14 @@ static void wq_open_custom_inspector(UIViewController *host, NSString *path, UIV
     UISearchController *search = [[UISearchController alloc] initWithSearchResultsController:nil];
     search.searchResultsUpdater = self;
     search.obscuresBackgroundDuringPresentation = NO;
-    search.searchBar.placeholder = _labels ? WQLocalized(@"Search names and bundle IDs") : WQLocalized(@"Search this folder");
     search.searchBar.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    // Container lists are searched by name and bundle ID, not their files.
+    if (!_labels) {
+        search.searchBar.scopeButtonTitles = @[WQLocalized(@"This Folder"), WQLocalized(@"Subfolders")];
+        search.searchBar.selectedScopeButtonIndex = [NSUserDefaults.standardUserDefaults boolForKey:kWQSearchSubfoldersPref] ? 1 : 0;
+        search.searchBar.delegate = self;
+    }
+    [self updateSearchPlaceholder:search.searchBar];
     search.searchBar.autocorrectionType = UITextAutocorrectionTypeNo;
     self.navigationItem.searchController = search;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
@@ -2272,15 +3868,6 @@ static void wq_open_custom_inspector(UIViewController *host, NSString *path, UIV
         return;
     }
     [super presentViewController:controller animated:animated completion:completion];
-}
-
-// Closes a progress window this view put up, and only that: dismissing from
-// self would also close an active search it sits on.
-static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
-{
-    UIViewController *presenter = hud.presentingViewController;
-    if (presenter && presenter.presentedViewController == hud) [presenter dismissViewControllerAnimated:YES completion:finish];
-    else finish();
 }
 
 - (void)viewDidDisappear:(BOOL)animated
@@ -2364,6 +3951,7 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
 {
     [super viewDidLayoutSubviews];
     if (fabs(self.tableView.bounds.size.width - _headerWidth) > 0.5) [self updateHeader];
+    if ([self grid] && [self gridColumnsForWidth:[self gridWidth]] != _gridColumns) [self.tableView reloadData];
 }
 
 - (void)promptFolderSearch
@@ -2381,9 +3969,7 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
     [alert addAction:wq_alert_action(@"Search", UIAlertActionStyleDefault, ^(UIAlertAction *__unused action) {
         NSString *query = [weakAlert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (!query.length) return;
-        WQFolderSearchViewController *results = [[WQFolderSearchViewController alloc] initWithPath:self->_path
-            query:query readOnly:self.readOnly || self->_backupStorage];
-        [self.navigationController pushViewController:results animated:YES];
+        [self searchSubfoldersFor:query];
     })];
     alert.preferredAction = alert.actions.lastObject;
     [self presentViewController:alert animated:YES completion:nil];
@@ -2400,12 +3986,67 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
     });
 }
 
+- (void)updateSearchPlaceholder:(UISearchBar *)bar
+{
+    bar.placeholder = _labels ? WQLocalized(@"Search names and bundle IDs")
+        : bar.selectedScopeButtonIndex == 1 ? WQLocalized(@"Search this folder and subfolders") : WQLocalized(@"Search this folder");
+}
+
+- (void)searchBar:(UISearchBar *)searchBar selectedScopeButtonIndexDidChange:(NSInteger)selectedScope
+{
+    [NSUserDefaults.standardUserDefaults setBool:selectedScope == 1 forKey:kWQSearchSubfoldersPref];
+    [self updateSearchPlaceholder:searchBar];
+    // Switched with a name typed: search for it right away.
+    if (selectedScope == 1) [self searchSubfoldersFor:searchBar.text];
+}
+
+- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar
+{
+    if (searchBar.selectedScopeButtonIndex == 1) [self searchSubfoldersFor:searchBar.text];
+    else [searchBar resignFirstResponder];
+}
+
+- (void)searchSubfoldersFor:(NSString *)text
+{
+    NSString *query = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!query.length || _labels) return;
+    [self.navigationItem.searchController.searchBar resignFirstResponder];
+    WQFolderSearchViewController *results = [[WQFolderSearchViewController alloc] initWithPath:_path
+        query:query readOnly:self.readOnly || _backupStorage];
+    [self.navigationController pushViewController:results animated:YES];
+}
+
 - (void)updateSearchResultsForSearchController:(UISearchController *)searchController
 {
     NSString *q = [searchController.searchBar.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
     _query = q.length ? q : nil;
     [self applyFilter];
     [self.tableView reloadData];
+}
+
+// Apps that have a backup Restore accepts (the Backed Up filter): the same
+// rule as in Apps. Reads folders: call it off the main thread.
+static NSSet<NSString *> *wq_backed_up_bundle_ids(void)
+{
+    return wq_apps_backed_up_ids();
+}
+
+- (void)readBackedUpIDs
+{
+    if (_readingBackedUp) return;
+    _readingBackedUp = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(wq_io(), ^{
+        NSSet *ids = wq_backed_up_bundle_ids();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf->_readingBackedUp = NO;
+            strongSelf->_backedUpIDs = ids;
+            [strongSelf applyFilter];
+            [strongSelf.tableView reloadData];
+        });
+    });
 }
 
 // App name, bundle or group ID, or file name; case and accents ignored.
@@ -2421,19 +4062,25 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
 
 - (void)applyFilter
 {
-    NSArray<WQItem *> *shown = _all ?: @[];
+    // Sorted once per listing or sort change, then only filtered: filtering
+    // keeps the order, so typing in the search field no longer sorts a
+    // folder of tens of thousands of items on every keystroke.
+    // The sort settings are shared by every folder screen: one that is still
+    // open underneath has to notice a change made in another.
+    NSInteger sortedBy = (NSInteger)wq_sort_key() * 4 + (wq_sort_ascending() ? 2 : 0) + (wq_folders_first() ? 1 : 0);
+    if (!_sortedAll || sortedBy != _sortedBy) {
+        _sortedAll = wq_sorted_items(_all ?: @[], wq_is_app_backup_folder(_path));
+        _sortedBy = sortedBy;
+    }
+    NSArray<WQItem *> *shown = _sortedAll;
     NSInteger filter = self.containerFilter;
     if (filter) {
         NSSet *backedUp = _backedUpIDs;
         if (filter == 3 && !backedUp) {
-            NSMutableSet *ids = [NSMutableSet new];
-            NSString *root = wq_app_backup_root();
-            for (NSString *bid in [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:nil]) {
-                if ([bid hasPrefix:@"."]) continue;
-                NSArray *units = [NSFileManager.defaultManager contentsOfDirectoryAtPath:[root stringByAppendingPathComponent:bid] error:nil];
-                for (NSString *u in units) if (![u hasPrefix:@"."]) { [ids addObject:bid]; break; }
-            }
-            backedUp = _backedUpIDs = ids;
+            // Normally read with the listing; until then on the IO queue,
+            // never here on the main thread (review de650ed).
+            [self readBackedUpIDs];
+            backedUp = [NSSet set];
         }
         shown = [shown filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(WQItem *item, NSDictionary *__unused b) {
             NSString *identifier = item.bundleID ?: item.label ?: @"";
@@ -2451,7 +4098,13 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
             return NO;
         }]];
     }
-    _items = wq_sorted_items(shown, wq_is_app_backup_folder(_path));
+    _items = shown;
+    // Each item's type is looked up once, not on every keystroke, and not
+    // at all with Thumbnails off (review de650ed).
+    _mayHaveThumbnails = wq_thumbnails_on() && [shown indexOfObjectPassingTest:^BOOL(WQItem *item, NSUInteger __unused i, BOOL *__unused stop) {
+        if (!item.thumbnailState) item.thumbnailState = wq_thumbnail_kind(item) != WQThumbnailNone ? 2 : 1;
+        return item.thumbnailState == 2;
+    }] != NSNotFound;
     // Alphabet sidebar: only for longer lists sorted by name.
     NSMutableArray *titles = [NSMutableArray new];
     NSMutableDictionary *rows = [NSMutableDictionary new];
@@ -2479,27 +4132,45 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
 // or a search or Show filter that matches nothing.
 - (void)updateEmptyState
 {
-    UIContentUnavailableConfiguration *config = nil;
+    NSString *symbol = nil, *title = nil, *detail = nil;
+    BOOL search = NO;
     if (_all && !_error && !_items.count) {
         if (_all.count) {
-            config = [UIContentUnavailableConfiguration searchConfiguration];
+            search = YES;
             if (!_query.length) {
-                config.text = WQLocalized(@"No Matches");
-                config.secondaryText = WQLocalized(@"The Show filter hides everything in this list.");
+                title = WQLocalized(@"No Matches");
+                detail = WQLocalized(@"The Show filter hides everything in this list.");
             }
         } else if (!_scanInFlight) {
-            config = [UIContentUnavailableConfiguration emptyConfiguration];
-            config.image = [UIImage systemImageNamed:@"folder"];
-            config.text = WQLocalized(@"Empty Folder");
-            config.secondaryText = WQLocalized(@"There are no files or folders in here.");
+            symbol = @"folder";
+            title = WQLocalized(@"Empty Folder");
+            detail = WQLocalized(@"There are no files or folders in here.");
         }
     }
-    self.contentUnavailableConfiguration = config;
+    if (@available(iOS 17.0, *)) {
+        UIContentUnavailableConfiguration *config = search
+            ? [UIContentUnavailableConfiguration searchConfiguration]
+            : (title ? [UIContentUnavailableConfiguration emptyConfiguration] : nil);
+        if (symbol.length) config.image = [UIImage systemImageNamed:symbol];
+        // A search keeps the system's own "No Results" text unless there is one to show.
+        if (title || !search) {
+            config.text = title;
+            config.secondaryText = detail;
+        }
+        self.contentUnavailableConfiguration = config;
+    } else {
+        // No system search configuration here: say it ourselves.
+        if (search && !title) {
+            symbol = @"magnifyingglass";
+            title = WQLocalized(@"No Matches");
+        }
+        wq_set_table_empty_state(self.tableView, symbol, title, detail);
+    }
 }
 
 - (NSArray<NSString *> *)sectionIndexTitlesForTableView:(UITableView *)tableView
 {
-    return _selectingBackups || _selectingFiles || _error ? nil : _indexTitles;
+    return _selectingBackups || _selectingFiles || _error || [self grid] ? nil : _indexTitles;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView sectionForSectionIndexTitle:(NSString *)title atIndex:(NSInteger)index
@@ -2513,6 +4184,7 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
 
 - (void)resortAfterChange
 {
+    _sortedAll = nil;   // the order changed (sort setting, or folder sizes arrived)
     [self applyFilter];
     [self.tableView reloadData];
     [self.tableView reloadSectionIndexTitles];
@@ -2552,7 +4224,7 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
     _selectingBackups = YES;
     [_selectedBackups removeAllObjects];
     if (!_doneItem) {
-        _doneItem = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Done") style:UIBarButtonItemStyleProminent
+        _doneItem = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Done") style:wq_primary_button_style()
                                                        target:self action:@selector(exitBackupSelection)];
         _deleteItem = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Delete") style:UIBarButtonItemStylePlain
                                                        target:self action:@selector(deleteSelectedBackups)];
@@ -2610,7 +4282,7 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
                     first = failure ?: @"Could not remove a backup.";
             }
             if (first) {
-                if (error) *error = [NSString stringWithFormat:@"%@ Some selected backups may still exist.", first];
+                if (error) *error = WQVerbatim(WQLocalizedFormat(@"%@ Some selected backups may still exist.", first));
                 return NO;
             }
             return YES;
@@ -2658,25 +4330,35 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
     UIBarButtonItem *flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
     if (_selectingFiles) {
         BOOL any = _selectedFiles.count > 0;
-        UIBarButtonItem *move = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Move") style:UIBarButtonItemStylePlain
-                                                                target:self action:@selector(moveSelectedFiles)];
-        UIBarButtonItem *zip = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Compress") style:UIBarButtonItemStylePlain
-                                                               target:self action:@selector(compressSelectedFiles)];
-        UIBarButtonItem *del = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Delete") style:UIBarButtonItemStylePlain
-                                                               target:self action:@selector(deleteSelectedFiles)];
+        // Icons, as in the Files app: with text, long translations (Spanish
+        // "Mover · Renombrar · Comprimir") pushed Delete off the screen. The
+        // titles stay as VoiceOver labels.
+        UIBarButtonItem *(^tool)(NSString *, NSString *, SEL) = ^UIBarButtonItem *(NSString *symbol, NSString *title, SEL action) {
+            UIBarButtonItem *item = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:symbol]
+                                                                     style:UIBarButtonItemStylePlain target:self action:action];
+            item.accessibilityLabel = title;
+            return item;
+        };
+        UIBarButtonItem *move = tool(@"folder", WQLocalizedNullable(@"Move"), @selector(moveSelectedFiles));
+        UIBarButtonItem *zip = tool(@"doc.zipper", WQLocalizedNullable(@"Compress"), @selector(compressSelectedFiles));
+        UIBarButtonItem *del = tool(@"trash", WQLocalizedNullable(@"Delete"), @selector(deleteSelectedFiles));
         del.tintColor = UIColor.systemRedColor;
-        UIBarButtonItem *rename = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Rename") style:UIBarButtonItemStylePlain
-                                                                  target:self action:@selector(renameSelectedFile)];
-        move.enabled = zip.enabled = del.enabled = any;
+        UIBarButtonItem *rename = tool(@"pencil", WQLocalizedNullable(@"Rename"), @selector(renameSelectedFile));
+        UIBarButtonItem *names = tool(@"list.bullet", WQLocalizedNullable(@"Share Names"), @selector(shareSelectedNames:));
+        UIBarButtonItem *copy = tool(@"doc.on.doc", WQLocalizedNullable(@"Copy"), @selector(copySelectedFiles));
+        move.enabled = copy.enabled = zip.enabled = del.enabled = names.enabled = any;
         rename.enabled = _selectedFiles.count == 1;   // issue #41
-        self.toolbarItems = wq_deleting_allowed() ? @[move, flex, rename, flex, zip, flex, del] : @[move, flex, rename, flex, zip];
+        self.toolbarItems = wq_deleting_allowed() ? @[move, flex, copy, flex, rename, flex, zip, flex, names, flex, del]
+                                                  : @[move, flex, copy, flex, rename, flex, zip, flex, names];
     } else if (gWQMovePaths.count) {
         UIBarButtonItem *cancel = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Cancel") style:UIBarButtonItemStylePlain
                                                                   target:self action:@selector(cancelMove)];
         UILabel *label = [UILabel new];
         label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
         label.textColor = UIColor.secondaryLabelColor;
-        label.text = gWQCopyPending ? WQLocalized(@"Copy to Folder…") : gWQMovePaths.count == 1
+        label.text = gWQCopyPending ? (gWQMovePaths.count == 1 ? WQLocalized(@"Copy to Folder…")
+                                                               : WQLocalizedFormat(@"Copying %lu items", (unsigned long)gWQMovePaths.count))
+            : gWQMovePaths.count == 1
             ? WQLocalizedFormat(@"Moving “%@”", gWQMovePaths.firstObject.lastPathComponent)
             : WQLocalizedFormat(@"Moving %lu items", (unsigned long)gWQMovePaths.count);
         label.lineBreakMode = NSLineBreakByTruncatingMiddle;
@@ -2685,7 +4367,7 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
         frame.size.width = MIN(frame.size.width, 180);
         label.frame = frame;
         UIBarButtonItem *info = [[UIBarButtonItem alloc] initWithCustomView:label];
-        UIBarButtonItem *here = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(gWQCopyPending ? @"Copy Here" : @"Move Here") style:UIBarButtonItemStyleProminent
+        UIBarButtonItem *here = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(gWQCopyPending ? @"Copy Here" : @"Move Here") style:wq_primary_button_style()
                                                                 target:self action:gWQCopyPending ? @selector(copyHere) : @selector(moveHere)];
         here.enabled = [self canMoveHere];
         self.toolbarItems = @[cancel, flex, info, flex, here];
@@ -2710,7 +4392,7 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
     _selectingFiles = YES;
     [_selectedFiles removeAllObjects];
     if (!_fileDoneItem) {
-        _fileDoneItem = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Done") style:UIBarButtonItemStyleProminent
+        _fileDoneItem = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Done") style:wq_primary_button_style()
                                                         target:self action:@selector(exitFileSelection)];
         _fileAllItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"checkmark.circle"]
                                                          style:UIBarButtonItemStylePlain
@@ -2760,6 +4442,20 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
     return identities;
 }
 
+- (void)shareSelectedNames:(UIBarButtonItem *)sender
+{
+    NSMutableArray<NSString *> *names = [NSMutableArray new];
+    NSMutableOrderedSet<NSString *> *rest = [_selectedFiles mutableCopy];
+    for (WQItem *item in _items) {
+        if (![rest containsObject:item.path]) continue;
+        [names addObject:item.path.lastPathComponent];
+        [rest removeObject:item.path];
+    }
+    // Selected, then hidden by the search field: still part of the selection.
+    for (NSString *path in rest) [names addObject:path.lastPathComponent];
+    wq_share_lines(self, names, sender);
+}
+
 - (void)moveSelectedFiles
 {
     NSArray<NSString *> *paths = [self selectedFilePaths];
@@ -2772,37 +4468,42 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
 - (void)startMove:(NSArray<NSString *> *)paths identities:(NSArray *)identities
 {
     wq_set_move_paths(paths, identities, NO);
-    wq_alert(self, paths.count == 1 ? WQLocalized(@"Move") : WQLocalizedFormat(@"Move %lu items", (unsigned long)paths.count),
+    wq_alert(self, paths.count == 1 ? @"Move" : WQVerbatim(WQLocalizedFormat(@"Move %lu items", (unsigned long)paths.count)),
              @"Open the folder you want to move to, then tap Move Here at the bottom. Any app's folder works.");
 }
 
 - (void)startCopy:(WQItem *)item
 {
     if (!item.identity || item.isLink || !(item.isRegular || item.isDir)) return;
-    wq_set_move_paths(@[item.path], @[item.identity], YES);
-    wq_alert(self, @"Copy to Folder…", @"Open the destination folder, then tap Copy Here.");
+    wq_start_copy(self, @[item.path], @[item.identity]);
+}
+
+- (void)copySelectedFiles
+{
+    NSArray<NSString *> *paths = [self selectedFilePaths];
+    if (!paths.count) return;
+    NSArray *identities = [self identitiesForPaths:paths];
+    [self exitFileSelection];
+    wq_start_copy(self, paths, identities);
 }
 
 - (void)copyHere
 {
     if (!gWQCopyPending || ![self canMoveHere]) return;
-    NSString *source = gWQMovePaths.firstObject;
-    NSDictionary *identity = wq_identity_at(gWQMoveIdentities, 0);
+    NSArray<NSString *> *sources = gWQMovePaths;
+    NSArray *identities = gWQMoveIdentities;
     NSString *folder = _path;
     wq_set_move_paths(nil, nil, NO);
     [self runBusy:WQLocalized(@"Copy") failure:WQLocalized(@"Copying failed.")
              work:^BOOL(NSString **error, NSString **__unused note) {
-        struct stat st;
-        if (!identity || !wq_stat(source, &st) || ![identity isEqualToDictionary:wq_identity_for_stat(&st)]) {
-            *error = WQLocalized(@"The item was moved, replaced or changed after it was selected. It was left as it is.");
-            return NO;
-        }
-        // A same-named item there is kept; the copy gets "Name 2".
-        NSString *name = wq_free_name_in(folder, source.lastPathComponent, [NSMutableSet new]);
-        if (!name) { *error = WQLocalized(@"No free name in this folder"); return NO; }
-        NSString *destination = [folder stringByAppendingPathComponent:name];
-        return S_ISDIR(st.st_mode) ? wq_copy_tree_new(source, destination, nil, error)
-                                  : wq_create_file_from(destination, source, error);
+        // Each item on its own: one that changed or failed doesn't stop the
+        // others. Names taken here, also by the copies, get "Name 2"; a SQLite
+        // database keeps its -wal/-shm under its new name (wq_copy_batch).
+        NSString *first = nil;
+        NSUInteger failed = wq_copy_batch(sources, identities ?: @[], folder, nil, &first);
+        if (failed) *error = sources.count == 1 ? first
+            : WQLocalizedFormat(@"Items not copied: %lu of %lu.\n\n%@", (unsigned long)failed, (unsigned long)sources.count, first);
+        return failed == 0;
     }];
 }
 
@@ -2819,16 +4520,10 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
     NSString *dest = _path;
     wq_set_move_paths(nil, nil, NO);
     [self runIO:^BOOL(NSString **error) {
-        NSUInteger failed = 0;
+        // Selecting a database together with its -wal no longer lets it move
+        // with rows still in the -wal; see wq_move_batch.
         NSString *first = nil;
-        for (NSUInteger i = 0; i < paths.count; i++) {
-            NSString *path = paths[i];
-            NSString *e = nil;
-            if (!wq_move_expecting(path, dest, wq_identity_at(identities, i), &e)) {
-                failed++;
-                if (!first) first = [NSString stringWithFormat:@"%@: %@", path.lastPathComponent, e ?: @"failed"];
-            }
-        }
+        NSUInteger failed = wq_move_batch(paths, identities, dest, &first);
         if (failed && error) {
             *error = paths.count == 1 ? first
                 : WQLocalizedFormat(@"Items not moved: %lu of %lu.\n\n%@", (unsigned long)failed, (unsigned long)paths.count, first);
@@ -2837,61 +4532,12 @@ static void wq_dismiss_hud(UIAlertController *hud, void (^finish)(void))
     } failure:WQLocalizedNullable(@"Cannot move")];
 }
 
-// Which SQLite set a selected file belongs to: its folder and base name.
-static NSString *wq_sqlite_set_key(NSString *path)
-{
-    return [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:
-            wq_sqlite_family_base(path.lastPathComponent)].lowercaseString;
-}
-
 - (void)deleteSelectedFiles
 {
-    if (wq_refuse_if_deleting_off(self)) return;
     NSArray<NSString *> *paths = [self selectedFilePaths];
     if (!paths.count) return;
-    NSArray *identities = [self identitiesForPaths:paths];
-    BOOL folders = NO, special = NO;
-    for (NSString *path in paths) {
-        struct stat st;
-        BOOL known = lstat(path.fileSystemRepresentation, &st) == 0 || wq_stat(path, &st);
-        if (known && S_ISDIR(st.st_mode)) folders = YES;
-        else if (known && !S_ISREG(st.st_mode)) special = YES;
-    }
-    if (folders) { [self exitFileSelection]; [self confirmDeleteFolders:paths identities:identities]; return; }
-    NSString *title = paths.count == 1 ? WQLocalizedFormat(@"Delete “%@”?", paths.firstObject.lastPathComponent)
-                                       : WQLocalizedFormat(@"Delete %lu items?", (unsigned long)paths.count);
-    // Links and special files have no backup; say so instead of promising one.
-    UIAlertController *alert = wq_alert_controller(title, special
-        ? @"Files are copied to Backups first. Links and special files (pipes, sockets) are removed without a backup and can't be restored."
-        : @"Files are copied to Backups first.", UIAlertControllerStyleAlert);
-    [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
-    [alert addAction:wq_alert_action(@"Delete", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused a) {
-        [self exitFileSelection];
-        [self runIO:^BOOL(NSString **error) {
-            NSUInteger failed = 0;
-            NSString *first = nil;
-            // Each SQLite database before its -wal/-shm, which are skipped
-            // when the database itself was not deleted: the set stays whole.
-            NSMutableDictionary<NSString *, NSString *> *failedSets = [NSMutableDictionary new];
-            for (NSNumber *index in wq_sqlite_family_order(paths)) {
-                NSUInteger i = index.unsignedIntegerValue;
-                NSString *path = paths[i];
-                NSString *set = wq_sqlite_set_key(path);
-                NSString *e = failedSets[set] ? wq_sqlite_family_skipped_text(failedSets[set]) : nil;
-                if (e || !wq_delete_expecting(path, wq_identity_at(identities, i), &e)) {
-                    failed++;
-                    if (!failedSets[set]) failedSets[set] = path.lastPathComponent;
-                    if (!first) first = [NSString stringWithFormat:@"%@: %@", path.lastPathComponent, e ?: @"failed"];
-                }
-            }
-            if (failed && error) {
-                *error = paths.count == 1 ? first
-                    : WQLocalizedFormat(@"Items not deleted: %lu of %lu.\n\n%@", (unsigned long)failed, (unsigned long)paths.count, first);
-            }
-            return failed == 0;
-        } failure:WQLocalizedNullable(@"Cannot delete")];
-    })];
-    [self presentViewController:alert animated:YES completion:nil];
+    wq_confirm_delete_selection(self, paths, [self identitiesForPaths:paths],
+                                ^{ [self exitFileSelection]; }, ^{ [self reload]; });
 }
 
 // "Name.zip", or "Name 2.zip" when that is taken in this folder.
@@ -2952,8 +4598,8 @@ static NSString *wq_sqlite_set_key(NSString *path)
             void (^finish)(void) = ^{
                 if (!ok && !quietCancel) wq_alert(self, failureTitle, error ?: @"Unknown error");
                 else if (ok && wasCancelled)
-                    wq_alert(self, title, note ? [NSString stringWithFormat:@"%@\n\n%@", WQLocalized(@"It had already finished when you cancelled, so the result was kept."), note]
-                                               : WQLocalized(@"It had already finished when you cancelled, so the result was kept."));
+                    wq_alert(self, title, WQVerbatim(note ? [NSString stringWithFormat:@"%@\n\n%@", WQLocalized(@"It had already finished when you cancelled, so the result was kept."), note]
+                                               : @"It had already finished when you cancelled, so the result was kept."));
                 else if (ok && done) { [self reload]; done(note); return; }
                 else if (ok && note) wq_alert(self, title, note);
                 [self reload];
@@ -3017,10 +4663,9 @@ static NSString *wq_sqlite_set_key(NSString *path)
         wq_open_file(self.navigationController, item.path, self.readOnly, WQOpenAuto);
     })];
     [sheet addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
-    NSUInteger row = [_items indexOfObject:item];
-    UITableViewCell *cell = row == NSNotFound ? nil : [self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:(NSInteger)row inSection:0]];
-    sheet.popoverPresentationController.sourceView = cell ?: self.view;
-    sheet.popoverPresentationController.sourceRect = (cell ?: self.view).bounds;
+    UIView *source = [self viewForItemPath:item.path];
+    sheet.popoverPresentationController.sourceView = source ?: self.view;
+    sheet.popoverPresentationController.sourceRect = (source ?: self.view).bounds;
     [self presentViewController:sheet animated:YES completion:nil];
 }
 
@@ -3070,7 +4715,7 @@ static NSString *wq_sqlite_set_key(NSString *path)
         dir.readOnly = self.readOnly;
         [self.navigationController pushViewController:dir animated:YES];
         if (note) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            wq_alert(dir, WQLocalized(@"Extracting"), note);
+            wq_alert(dir, @"Extracting", note);
         });
     } : nil];
 }
@@ -3173,8 +4818,10 @@ static NSString *wq_sqlite_set_key(NSString *path)
         for (NSString *entry in entries) {
             entryIndex++;
             // Each container needs a token and its identifier: hundreds take a
-            // few seconds, so show where it is.
-            if (haveFullPaths && (entryIndex == 1 || entryIndex % 10 == 0)) {
+            // few seconds, so show where it is. That includes folders hotd0g
+            // lists directly (iOS 15-18): the names come at once, the labels
+            // need a grant each.
+            if ((haveFullPaths || labels) && (entryIndex == 1 || entryIndex % 10 == 0)) {
                 NSUInteger shown = entryIndex;
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (generation != self->_scanGeneration || cancellation.isCancelled) return;
@@ -3230,10 +4877,11 @@ static NSString *wq_sqlite_set_key(NSString *path)
                 item.isRegular = S_ISREG(st.st_mode);
                 item.identity = wq_identity_for_stat(&st);
                 item.size = (unsigned long long)st.st_size;
+                item.diskSize = wq_allocated_size(&st);
                 item.mode = st.st_mode;
                 item.uid = st.st_uid;
                 item.unreadable = !item.isLink && (item.isDir || item.isRegular) && !wq_stat_readable(&st);
-                item.modified = [NSDate dateWithTimeIntervalSince1970:st.st_mtimespec.tv_sec];
+                item.modified = wq_date_for_timespec(st.st_mtimespec);
                 item.created = [NSDate dateWithTimeIntervalSince1970:st.st_birthtimespec.tv_sec];
             }
             if (!haveFullPaths && labels && item.isDir && wq_looks_like_uuid(name)) {
@@ -3262,6 +4910,8 @@ static NSString *wq_sqlite_set_key(NSString *path)
             }
             [items addObject:item];
         }
+        // The Backed Up filter's list, read here with the listing.
+        NSSet *backedUp = [path.lastPathComponent isEqualToString:@"Application"] ? wq_backed_up_bundle_ids() : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (generation != self->_scanGeneration) return;
             self->_scanInFlight = NO;
@@ -3273,14 +4923,19 @@ static NSString *wq_sqlite_set_key(NSString *path)
                 return;
             }
             self->_all = items;
-            self->_backedUpIDs = nil;   // read again with the new listing
+            self->_sortedAll = nil;
+            self->_backedUpIDs = backedUp;   // read again with the new listing
             self->_allEnumerated = haveFullPaths;
             [self applyFilter];
             [self countChildrenOf:items generation:generation cancellation:cancellation];
             self->_error = (names || childPaths != nil) ? nil
                 : (error.length ? error
-                   : !wq_app_group() ? WQLocalized(@"NVD Files has no App Group, so it can't open other apps' folders. Re-sign it with a tool that keeps the App Group (see Signing in the README).")
+                   : !wq_app_group() && wq_worse_query_supported_os() ? WQLocalized(@"NVD Files has no App Group, so it can't open other apps' folders. Re-sign it with a tool that keeps the App Group (see Signing in the README).")
                    : wq_full_scan_was_declined() ? WQLocalized(@"Not listed yet: this needs a scan of all files. Pull down to start it.")
+                   // Only where hotd0g is the route in use: one failed fallback
+                   // attempt elsewhere must not blame it for a worse_query reason.
+                   : !wq_worse_query_available() && wq_hotdog_identity_problem() ? wq_hotdog_identity_problem()
+                   : !wq_worse_query_available() && wq_hotdog_service_refused() ? WQLocalized(@"The Siri Shortcuts service, which hotd0g goes through, isn't answering. Restart the device, then open NVD Files again. On a jailbroken device, killing siriactionsd (for example with CocoaTop) does the same: it starts again on the next connection.")
                    : WQLocalized(@"Cannot list this folder. Container enumeration failed; see Log."));
             self->_scanStatus = nil;
             self->_lastReloadFinished = NSDate.date.timeIntervalSinceReferenceDate;
@@ -3288,6 +4943,7 @@ static NSString *wq_sqlite_set_key(NSString *path)
             [self updateHeader];
             [self updateEmptyState];
             [self.tableView reloadData];
+            [self revealPendingItem];
             // After _error is current and the rows are on screen: an error
             // just cleared no longer stops it, and visible rows go first.
             [self measureFolderSizesOf:items generation:generation];
@@ -3439,8 +5095,9 @@ static NSString *wq_sqlite_set_key(NSString *path)
 {
     if (!_visibleFolders) return;
     NSMutableSet *paths = [NSMutableSet new];
-    for (NSIndexPath *indexPath in self.tableView.indexPathsForVisibleRows)
-        if ((NSUInteger)indexPath.row < _items.count) [paths addObject:_items[(NSUInteger)indexPath.row].path];
+    [[self visibleItemIndexes] enumerateIndexesUsingBlock:^(NSUInteger index, BOOL *__unused stop) {
+        [paths addObject:self->_items[index].path];
+    }];
     _visibleFolders.paths = paths;
 }
 
@@ -3453,11 +5110,39 @@ static NSString *wq_sqlite_set_key(NSString *path)
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
-    return _error ? 1 : (NSInteger)_items.count;
+    if (_error) return 1;
+    if ([self grid]) {
+        // Read with every reload, so rows and tiles always agree.
+        _gridColumns = [self gridColumnsForWidth:[self gridWidth]];
+        return (NSInteger)((_items.count + _gridColumns - 1) / _gridColumns);
+    }
+    return (NSInteger)_items.count;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    return [self grid] ? [self gridRowHeight] : UITableViewAutomaticDimension;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
+    if ([self grid]) {
+        WQGridRowCell *row = [tableView dequeueReusableCellWithIdentifier:@"grid"]
+            ?: [[WQGridRowCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"grid"];
+        row.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
+        row.inset = kWQGridInset;
+        row.gap = kWQGridGap;
+        NSUInteger n = MAX((NSUInteger)1, _gridColumns);
+        [row useColumns:n owner:self];
+        for (NSUInteger column = 0; column < n; column++) {
+            NSUInteger index = (NSUInteger)indexPath.row * n + column;
+            WQGridTile *tile = row.tiles[column];
+            tile.index = index;
+            tile.hidden = index >= _items.count;
+            if (!tile.hidden) [self configureTile:tile item:_items[index]];
+        }
+        return row;
+    }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"item"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"item"];
     cell.backgroundColor = wq_prism_enabled() ? [UIColor clearColor] : nil;
@@ -3477,7 +5162,10 @@ static NSString *wq_sqlite_set_key(NSString *path)
     c.text = item.label ?: item.name;
     BOOL byCreated = wq_sort_key() == WQSortCreated;
     NSString *date = wq_folder_date_text(byCreated ? item.created : item.modified);
-    NSString *detail = item.isDir ? date : WQLocalizedFormat(@"%@ · %@", wq_size_text(item.size), date);
+    // Files: size, kind ("PNG image", #106) and date.
+    NSString *kind = wq_kind_text(item);
+    NSString *detail = item.isDir ? date : WQLocalizedFormat(@"%@ · %@", wq_file_size_text(item),
+                                                            kind ? WQLocalizedFormat(@"%@ · %@", kind, date) : date);
     // Empty folders say so (item count or size), rather than "0 items".
     BOOL emptyFolder = item.isDir && item.childCount == 0;
     if (emptyFolder) {
@@ -3502,9 +5190,11 @@ static NSString *wq_sqlite_set_key(NSString *path)
     c.secondaryText = detail;
     c.secondaryTextProperties.color = UIColor.secondaryLabelColor;
     UIImage *appIcon = item.bundleID ? wq_app_icon(item.bundleID) : nil;
-    c.image = appIcon ?: [UIImage systemImageNamed:item.unreadable ? (item.isDir ? @"lock.fill" : @"lock.doc")
-                                                 : item.isDir ? @"folder.fill" : (item.isLink ? @"link" : @"doc")];
-    if (appIcon) c.imageProperties.maximumSize = CGSizeMake(36, 36);
+    UIImage *thumbnail = [self thumbnailForItem:item];
+    wq_list_row_image(c, thumbnail, appIcon ?: [UIImage systemImageNamed:item.unreadable ? (item.isDir ? @"lock.fill" : @"lock.doc")
+                                                 : item.isDir ? @"folder.fill" : (item.isLink ? @"link" : @"doc")],
+                      _mayHaveThumbnails && wq_thumbnails_on());
+    if (appIcon && !thumbnail) c.imageProperties.maximumSize = CGSizeMake(36, 36);
     if (item.unreadable) {
         c.textProperties.color = UIColor.tertiaryLabelColor;
         c.secondaryTextProperties.color = UIColor.tertiaryLabelColor;
@@ -3529,7 +5219,7 @@ static NSString *wq_sqlite_set_key(NSString *path)
 
 - (NSIndexPath *)tableView:(UITableView *)tableView willSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
-    if (_error || indexPath.section != 0 || (NSUInteger)indexPath.row >= _items.count) return nil;
+    if (_error || [self grid] || indexPath.section != 0 || (NSUInteger)indexPath.row >= _items.count) return nil;
     if (!_selectingBackups) return indexPath;
     WQItem *item = _items[(NSUInteger)indexPath.row];
     return wq_backup_unit_deletable(item.path) ? indexPath : nil;
@@ -3537,40 +5227,42 @@ static NSString *wq_sqlite_set_key(NSString *path)
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
+    [tableView deselectRowAtIndexPath:indexPath animated:!(_selectingFiles || _selectingBackups)];
+    if (_error || [self grid] || indexPath.section != 0 || (NSUInteger)indexPath.row >= _items.count) return;
+    [self activateItemAtIndex:(NSUInteger)indexPath.row];
+}
+
+// A tap on a row or tile: toggles it while selecting, else opens it.
+- (void)activateItemAtIndex:(NSUInteger)index
+{
+    if (_error || index >= _items.count) return;
     if (_selectingFiles) {
-        [tableView deselectRowAtIndexPath:indexPath animated:NO];
-        if (indexPath.section != 0 || (NSUInteger)indexPath.row >= _items.count) return;
-        NSString *path = _items[(NSUInteger)indexPath.row].path;
+        NSString *path = _items[index].path;
         if ([_selectedFiles containsObject:path]) [_selectedFiles removeObject:path];
         else [_selectedFiles addObject:path];
-        [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+        [self reloadItemAtIndex:index];
         [self updateFileSelectionTitle];
         return;
     }
     if (_selectingBackups) {
-        if (indexPath.section != 0 || (NSUInteger)indexPath.row >= _items.count) return;
-        WQItem *selected = _items[(NSUInteger)indexPath.row];
+        WQItem *selected = _items[index];
         if (!wq_backup_unit_deletable(selected.path)) return;
         // Toggled here, as for files: reloading rows (and Select All) drops
         // the table's own selection, so a second tap never arrived as a
         // deselect and a checked backup could not be unchecked.
-        [tableView deselectRowAtIndexPath:indexPath animated:NO];
         if ([_selectedBackups containsObject:selected.path]) [_selectedBackups removeObject:selected.path];
         else [_selectedBackups addObject:selected.path];
-        [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+        [self reloadItemAtIndex:index];
         [self updateBackupSelectionBar];
         return;
     }
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (_error) return;
-    if (indexPath.section != 0 || (NSUInteger)indexPath.row >= _items.count) return;
-    WQItem *item = _items[(NSUInteger)indexPath.row];
+    WQItem *item = _items[index];
     UIViewController *next;
     if (item.unreadable) {
         NSString *owner = item.uid == 0 ? @"root" : [NSString stringWithFormat:@"uid %u", item.uid];
-        wq_alert(self, WQLocalized(@"No access"),
-                 WQLocalizedFormat(@"This item belongs to %@ (mode %o). NVD Files runs as mobile (uid %d) and can't open it; no app without root can.",
-                                   owner, item.mode & 07777, (int)getuid()));
+        wq_alert(self, @"No access",
+                 WQVerbatim(WQLocalizedFormat(@"This item belongs to %@ (mode %o). NVD Files runs as mobile (uid %d) and can't open it; no app without root can.",
+                                   owner, item.mode & 07777, (int)getuid())));
         return;
     }
     if (item.isLink) {
@@ -3602,7 +5294,7 @@ static NSString *wq_sqlite_set_key(NSString *path)
 
 - (void)tableView:(UITableView *)tableView didDeselectRowAtIndexPath:(NSIndexPath *)indexPath
 {
-    if (!_selectingBackups) return;
+    if (!_selectingBackups || [self grid]) return;
     if (indexPath.section != 0 || (NSUInteger)indexPath.row >= _items.count) return;
     WQItem *item = _items[(NSUInteger)indexPath.row];
     [_selectedBackups removeObject:item.path];
@@ -3614,7 +5306,7 @@ static NSString *wq_sqlite_set_key(NSString *path)
 // long-press menu (files are backed up first; backups only as whole units).
 - (UISwipeActionsConfiguration *)deleteSwipeForRowAtIndexPath:(NSIndexPath *)indexPath
 {
-    if (_selectingBackups || _selectingFiles || _error || !wq_deleting_allowed()) return nil;
+    if (_selectingBackups || _selectingFiles || _error || [self grid] || !wq_deleting_allowed()) return nil;
     if (indexPath.section != 0 || (NSUInteger)indexPath.row >= _items.count) return nil;
     WQItem *item = _items[(NSUInteger)indexPath.row];
     BOOL backupUnit = item.isDir && wq_backup_unit_deletable(item.path);
@@ -3657,28 +5349,43 @@ static NSString *wq_sqlite_set_key(NSString *path)
 - (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
     contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath point:(CGPoint)point
 {
-    if (_selectingBackups || _selectingFiles || _error) return nil;
+    if (_selectingBackups || _selectingFiles || _error || [self grid]) return nil;
     if (indexPath.section != 0 || (NSUInteger)indexPath.row >= _items.count) return nil;
-    WQItem *item = _items[(NSUInteger)indexPath.row];
+    return [self menuConfigurationForItem:_items[(NSUInteger)indexPath.row]];
+}
+
+// The touch-and-hold menu of a row or tile.
+- (UIContextMenuConfiguration *)menuConfigurationForItem:(WQItem *)item
+{
     NSString *itemPath = [item.path copy];
     __weak typeof(self) weakSelf = self;
     WQItem *(^currentItem)(void) = ^WQItem *{
         WQDirViewController *strongSelf = weakSelf;
-        if (!strongSelf || indexPath.section != 0 || (NSUInteger)indexPath.row >= strongSelf->_items.count) return nil;
-        WQItem *current = strongSelf->_items[(NSUInteger)indexPath.row];
-        return [current.path isEqualToString:itemPath] ? current : nil;
+        if (!strongSelf) return nil;
+        for (WQItem *current in strongSelf->_items) if ([current.path isEqualToString:itemPath]) return current;
+        return nil;
     };
+    UIView *(^sourceView)(void) = ^UIView *{ return [weakSelf viewForItemPath:itemPath]; };
     return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
         actionProvider:^UIMenu *(NSArray<UIMenuElement *> *__unused suggested) {
         WQItem *current = currentItem();
         WQDirViewController *strongSelf = weakSelf;
         if (!current || !strongSelf) return nil;
         NSMutableArray *actions = [NSMutableArray new];
+        if (current.isDir && !current.isLink && wq_windows_available()) {
+            NSString *folderTitle = current.label ?: current.name;
+            BOOL ro = strongSelf.readOnly;
+            [actions addObject:[UIAction actionWithTitle:WQLocalizedNullable(@"Open in New Window") image:[UIImage systemImageNamed:@"plus.square.on.square"]
+                                              identifier:nil handler:^(UIAction *__unused a) {
+                WQItem *latest = currentItem();
+                if (latest && weakSelf) wq_open_in_new_window(weakSelf, latest.path, folderTitle, ro);
+            }]];
+        }
         if (current.isDir) {
             [actions addObject:[UIAction actionWithTitle:WQLocalizedNullable(@"Share as ZIP (AirDrop…)") image:[UIImage systemImageNamed:@"square.and.arrow.up"]
                                               identifier:nil handler:^(UIAction *__unused a) {
                 WQItem *latest = currentItem();
-                UITableViewCell *cell = [weakSelf.tableView cellForRowAtIndexPath:indexPath];
+                UIView *cell = sourceView();
                 if (latest && weakSelf) wq_share_folder(weakSelf, latest.path, nil, cell);
             }]];
         }
@@ -3686,7 +5393,7 @@ static NSString *wq_sqlite_set_key(NSString *path)
             [actions addObject:[UIAction actionWithTitle:WQLocalizedNullable(@"Share") image:[UIImage systemImageNamed:@"square.and.arrow.up"]
                                               identifier:nil handler:^(UIAction *__unused a) {
                 WQItem *latest = currentItem();
-                UITableViewCell *cell = [weakSelf.tableView cellForRowAtIndexPath:indexPath];
+                UIView *cell = sourceView();
                 if (latest && weakSelf) wq_share(weakSelf, latest.path, cell);
             }]];
             NSString *original = wq_backup_original_path(current.path);
@@ -3716,7 +5423,7 @@ static NSString *wq_sqlite_set_key(NSString *path)
                 [UIAction actionWithTitle:WQLocalizedNullable(@"Custom Inspector…") image:[UIImage systemImageNamed:@"curlybraces"] identifier:nil
                                   handler:^(UIAction *__unused a) {
                     WQDirViewController *strongSelf = weakSelf; WQItem *latest = currentItem();
-                    if (strongSelf && latest) wq_open_custom_inspector(strongSelf, latest.path, [strongSelf.tableView cellForRowAtIndexPath:indexPath]);
+                    if (strongSelf && latest) wq_open_custom_inspector(strongSelf, latest.path, sourceView());
                 }],
             ]]];
         }
@@ -3725,6 +5432,18 @@ static NSString *wq_sqlite_set_key(NSString *path)
             WQItem *latest = currentItem();
             if (latest) UIPasteboard.generalPasteboard.string = latest.path;
         }]];
+        if (current.isDir) {
+            // Same entry as the folder's own ⋯ menu makes, by canonical path.
+            NSString *favoritePath = WQCanonicalVarPath(current.path);
+            NSString *favoriteTitle = current.label ?: current.name;
+            BOOL saved = wq_favorite_index(wq_favorites(), favoritePath) != NSNotFound;
+            BOOL ro = weakSelf.readOnly;
+            [actions addObject:[UIAction actionWithTitle:WQLocalized(saved ? @"Remove from Favorites" : @"Add to Favorites")
+                                                   image:[UIImage systemImageNamed:saved ? @"star.slash" : @"star"]
+                                              identifier:nil handler:^(UIAction *__unused a) {
+                wq_set_favorite(favoritePath, favoriteTitle, ro, !saved);
+            }]];
+        }
         // Inside an app's data container: let the Cache Cleaner empty this
         // folder or delete this file on request.
         if (!current.isLink && (current.isDir || current.isRegular) && WQCacheCustomRelativeForPath(current.path, NULL)) {
@@ -3836,7 +5555,7 @@ static NSString *wq_sqlite_set_key(NSString *path)
 
 - (void)promptNewFolder
 {
-    UIAlertController *alert = wq_alert_controller(@"New Folder", _path, UIAlertControllerStyleAlert);
+    UIAlertController *alert = wq_alert_controller(@"New Folder", WQVerbatim(_path), UIAlertControllerStyleAlert);
     [alert addTextFieldWithConfigurationHandler:^(UITextField *f) { f.placeholder = WQLocalizedNullable(@"Name"); }];
     [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
     __weak UIAlertController *weakAlert = alert;   // the action belongs to the alert
@@ -3862,7 +5581,7 @@ static NSString *wq_sqlite_set_key(NSString *path)
 
 - (void)promptRename:(WQItem *)item
 {
-    UIAlertController *alert = wq_alert_controller(@"Rename", item.path, UIAlertControllerStyleAlert);
+    UIAlertController *alert = wq_alert_controller(@"Rename", WQVerbatim(item.path), UIAlertControllerStyleAlert);
     [alert addTextFieldWithConfigurationHandler:^(UITextField *f) { f.text = item.name; }];
     [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
     __weak UIAlertController *weakAlert = alert;   // the action belongs to the alert
@@ -3888,92 +5607,9 @@ static NSString *wq_sqlite_set_key(NSString *path)
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-// Folders and everything in them (and any files among `paths`): counted
-// first, so the alert says how much goes, which of it is backed up (regular
-// files) and which is not (links, pipes, sockets), and whether the count is
-// complete. `identities` are the selected objects (NSNull when unknown).
 - (void)confirmDeleteFolders:(NSArray<NSString *> *)paths identities:(NSArray *)identities
 {
-    if (wq_refuse_if_deleting_off(self)) return;
-    for (NSString *path in paths) {
-        if (wq_is_protected_folder(path)) {
-            wq_alert(self, @"Cannot delete", WQLocalizedFormat(@"%@\n\nThis folder holds an app's or the system's data and can't be deleted here.", path));
-            return;
-        }
-    }
-    dispatch_async(wq_io(), ^{
-        static const NSUInteger kLimit = 1000000;
-        WQTreeCount total = { 0, 0, 0, WQTreeCountExact };
-        for (NSString *path in paths) {
-            if (total.regular + total.other >= kLimit) { total.state = MAX(total.state, WQTreeCountLimited); break; }
-            WQTreeCount count = wq_tree_count(path, kLimit - total.regular - total.other);
-            total.regular += count.regular; total.other += count.other; total.bytes += count.bytes;
-            total.state = MAX(total.state, count.state);   // Unreadable outranks Limited
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSString *title = paths.count == 1 ? WQLocalizedFormat(@"Delete “%@”?", paths.firstObject.lastPathComponent)
-                                               : WQLocalizedFormat(@"Delete %lu items?", (unsigned long)paths.count);
-            NSMutableString *message = [WQLocalizedFormat(@"%lu files (%@) in total, including everything in the folders. Each file is copied to Backups first and can be restored from Recently Deleted.",
-                                                          (unsigned long)total.regular, wq_size_text(total.bytes)) mutableCopy];
-            if (total.other)
-                [message appendFormat:@"\n\n%@", WQLocalizedFormat(@"%lu links or special files (pipes, sockets) are removed without a backup and can't be restored.",
-                                                                    (unsigned long)total.other)];
-            if (total.state == WQTreeCountLimited)
-                [message appendFormat:@"\n\n%@", WQLocalizedFormat(@"Counting stopped at %lu items, so there may be more.", (unsigned long)kLimit)];
-            else if (total.state == WQTreeCountUnreadable)
-                [message appendFormat:@"\n\n%@", WQLocalized(@"Some folders or items could not be read, so these totals may be incomplete. Anything in them that is not a regular file is removed without a backup.")];
-            UIAlertController *alert = wq_alert_controller(title, nil, UIAlertControllerStyleAlert);
-            alert.message = message;
-            [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
-            [alert addAction:wq_alert_action(@"Delete", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused a) {
-                [self deleteTrees:paths identities:identities total:total.regular + total.other];
-            })];
-            [self presentViewController:alert animated:YES completion:nil];
-        });
-    });
-}
-
-- (void)deleteTrees:(NSArray<NSString *> *)paths identities:(NSArray *)identities total:(NSUInteger)total
-{
-    WQScanCancellation *cancellation = [WQScanCancellation new];
-    UIAlertController *hud = wq_alert_controller(@"Deleting…", @"Starting…", UIAlertControllerStyleAlert);
-    [hud addAction:wq_alert_action(@"Stop", UIAlertActionStyleCancel, ^(UIAlertAction *__unused a) { [cancellation cancel]; })];
-    [self presentViewController:hud animated:YES completion:nil];
-    dispatch_async(wq_io(), ^{
-        __block CFAbsoluteTime lastUpdate = 0;
-        __block NSUInteger done = 0;
-        NSString *error = nil;
-        BOOL ok = YES;
-        for (NSUInteger i = 0; i < paths.count; i++) {
-            NSString *path = paths[i];
-            NSUInteger before = done, deleted = 0;
-            NSString *e = nil;
-            ok = wq_delete_tree_expecting(path, wq_identity_at(identities, i), ^BOOL { return cancellation.isCancelled; }, ^(NSUInteger n) {
-                NSUInteger now = before + n;
-                CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
-                if (t - lastUpdate < 0.2) return;
-                lastUpdate = t;
-                NSString *text = WQLocalizedFormat(@"%lu of %lu files", (unsigned long)now, (unsigned long)total);
-                dispatch_async(dispatch_get_main_queue(), ^{ hud.message = text; });
-            }, &deleted, NULL, &e);
-            done += deleted;
-            if (!ok) { error = e; break; }
-        }
-        BOOL stopped = cancellation.isCancelled;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            void (^finish)(void) = ^{
-                if (!ok && !stopped)
-                    wq_alert(self, @"Not everything was deleted",
-                             WQLocalizedFormat(@"%lu files were deleted (copies are in Backups), then:\n%@", (unsigned long)done, error ?: @"unknown error"));
-                // Stopped part-way: say what is already gone (review DR-55).
-                else if (stopped && done)
-                    wq_alert(self, @"Stopped",
-                             WQLocalizedFormat(@"Stopped after %lu files were deleted. Copies of deleted files are in Backups; the rest is still there.", (unsigned long)done));
-                [self reload];
-            };
-            wq_dismiss_hud(hud, finish);
-        });
-    });
+    wq_confirm_delete_folders_flow(self, paths, identities, ^{ [self reload]; });
 }
 
 - (void)confirmDelete:(WQItem *)item
@@ -3994,10 +5630,10 @@ static NSString *wq_sqlite_set_key(NSString *path)
     } else {
         message = WQLocalizedFormat(@"%@\n\nThis special file is removed; no backup is kept.", item.path);
     }
-    UIAlertController *alert = wq_alert_controller(WQLocalizedFormat(@"Delete \"%@\"?", item.name), message, UIAlertControllerStyleAlert);
+    UIAlertController *alert = wq_alert_controller(WQVerbatim(WQLocalizedFormat(@"Delete \"%@\"?", item.name)), message, UIAlertControllerStyleAlert);
     [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
     [alert addAction:wq_alert_action(@"Delete", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused a) {
-        [self runIO:^BOOL(NSString **error) { return wq_delete_expecting(item.path, item.identity, error); } failure:WQLocalizedNullable(@"Cannot delete")];
+        [self runIO:^BOOL(NSString **error) { return wq_delete_set_expecting(item.path, item.identity, NULL, error); } failure:WQLocalizedNullable(@"Cannot delete")];
     })];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -4011,17 +5647,10 @@ static NSString *wq_sqlite_set_key(NSString *path)
     [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
     [alert addAction:wq_alert_action(@"Restore", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused a) {
         [self runIO:^BOOL(NSString **error) {
-            struct stat st;
             NSMutableArray<NSString *> *units = [NSMutableArray new];
-            if (!wq_stat(original, &st)) {
-                if (!wq_create_file_from(original, backup, error)) return NO;
-            } else {
-                NSString *unit = nil;
-                if (!wq_write_from_file_with_backup(original, backup, &unit, error)) return NO;
-                if (unit) [units addObject:unit];
-            }
-            // An SQLite database: its live -wal/-shm would reopen the newer data.
-            if (!wq_sqlite_restore_sidecars(original, backup, units, error)) return NO;
+            // An SQLite database: its live -wal/-shm would reopen the newer
+            // data. Checked first; on a failure nothing stays changed.
+            if (!wq_restore_file_set(original, backup, YES, units, error)) return NO;
             // Keep Data Before Restore off: drop the copies of what was replaced.
             if (!wq_keep_before_restore()) {
                 for (NSString *unit in units) {
@@ -4054,29 +5683,8 @@ static NSString *wq_sqlite_set_key(NSString *path)
 {
     // Folders can't be handed over as a copy; the picker grants temporary
     // access to the folder itself, which is copied with everything inside.
-    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
-        initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
-    picker.allowsMultipleSelection = YES;
-    picker.delegate = self;
     _importingFolder = YES;
-    [self presentViewController:picker animated:YES completion:nil];
-}
-
-// A name in dir that nothing uses yet: "Name", "Name 2", … (keeps the extension).
-static NSString *wq_free_name_in(NSString *dir, NSString *name, NSMutableSet<NSString *> *claimed)
-{
-    NSString *ext = name.pathExtension, *stem = name.stringByDeletingPathExtension;
-    if (!stem.length) { stem = name; ext = @""; }
-    for (NSUInteger n = 1; n < 10000; n++) {
-        NSString *candidate = n == 1 ? name : [NSString stringWithFormat:@"%@ %lu", stem, (unsigned long)n];
-        if (n > 1 && ext.length) candidate = [candidate stringByAppendingPathExtension:ext];
-        struct stat st;
-        if ([claimed containsObject:candidate.lowercaseString] ||
-            wq_stat([dir stringByAppendingPathComponent:candidate], &st)) continue;
-        [claimed addObject:candidate.lowercaseString];
-        return candidate;
-    }
-    return nil;
+    if (!wq_present_folder_picker(self, self, YES)) _importingFolder = NO;
 }
 
 // Shows a progress alert while work runs on the IO queue, then reports.
@@ -4105,7 +5713,6 @@ static NSString *wq_free_name_in(NSString *dir, NSString *name, NSMutableSet<NSS
     NSString *source = item.path;
     NSString *directory = source.stringByDeletingLastPathComponent;
     NSDictionary *identity = item.identity;
-    BOOL isDirectory = item.isDir;
     [self runBusy:WQLocalized(@"Duplicating…") failure:WQLocalized(@"Copying failed.")
              work:^BOOL(NSString **error, NSString **__unused note) {
         if (!identity || ![identity isEqualToDictionary:wq_item_identity(source)]) {
@@ -4114,11 +5721,9 @@ static NSString *wq_free_name_in(NSString *dir, NSString *name, NSMutableSet<NSS
         }
         // Reserve the original name even if it disappears after the identity check.
         NSMutableSet *claimed = [NSMutableSet setWithObject:source.lastPathComponent.lowercaseString];
-        NSString *name = wq_free_name_in(directory, source.lastPathComponent, claimed);
-        if (!name) { *error = WQLocalized(@"No free name in this folder"); return NO; }
-        NSString *destination = [directory stringByAppendingPathComponent:name];
-        return isDirectory ? wq_copy_tree_new(source, destination, nil, error)
-                           : wq_create_file_from(destination, source, error);
+        // Same rules as Copy: a SQLite database with pending rows isn't
+        // duplicated without them, and a -wal/-shm not on its own.
+        return wq_copy_batch(@[source], @[identity], directory, claimed, error) == 0;
     }];
 }
 
@@ -4142,8 +5747,8 @@ static NSString *wq_free_name_in(NSString *dir, NSString *name, NSMutableSet<NSS
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!conflicts.count) { [self importFiles:sources into:dir replacing:nil]; return; }
             UIAlertController *ask = wq_alert_controller(@"Replace existing files?",
-                WQLocalizedFormat(@"%lu of the %lu files already exist here. Replace them (each is backed up first) or keep both?",
-                                  (unsigned long)conflicts.count, (unsigned long)sources.count), UIAlertControllerStyleAlert);
+                WQVerbatim(WQLocalizedFormat(@"%lu of the %lu files already exist here. Replace them (each is backed up first) or keep both?",
+                                  (unsigned long)conflicts.count, (unsigned long)sources.count)), UIAlertControllerStyleAlert);
             [ask addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, ^(UIAlertAction *__unused a) {
                 for (NSString *source in sources) [NSFileManager.defaultManager removeItemAtPath:source error:nil];
             })];
@@ -4169,51 +5774,104 @@ static NSString *wq_free_name_in(NSString *dir, NSString *name, NSMutableSet<NSS
         // An imported SQLite database goes in before its -wal/-shm, which are
         // skipped when it fails: a -wal on top of another database corrupts it.
         NSMutableDictionary<NSString *, NSString *> *failedSets = [NSMutableDictionary new];
-        // A database that got another name ("db 2.sqlite") takes its -wal/-shm
-        // along: under their own names they would sit beside the database
-        // that was already here, which then replays a foreign -wal.
-        NSMutableDictionary<NSString *, NSString *> *movedSets = [NSMutableDictionary new];
+        // The name each database went in under. Its -wal/-shm take that name
+        // ("db 2.sqlite-wal"): under their own names they would sit beside the
+        // database that was already here, which then replays a foreign -wal.
+        // A new name is chosen with its companion names free, so they fit.
+        NSMutableDictionary<NSString *, NSString *> *importedAs = [NSMutableDictionary new];
+        // Files of a set this import created, to take back if one of its
+        // companions fails: a database without its -wal lacks committed rows.
+        // Replaced files are listed too (with their backup), and written back.
+        NSMutableDictionary<NSString *, NSMutableArray<NSArray *> *> *created = [NSMutableDictionary new];
+        NSUInteger withdrawn = 0;
+        NSMutableSet<NSString *> *incoming = [NSMutableSet new];
+        for (NSString *source in sources) [incoming addObject:source.lastPathComponent.lowercaseString];
+        // Writes over a file, keeping what the rollback needs.
+        // The replaced files of one set share a backup unit, so restoring it
+        // brings back the database with its -wal (review of build 142, D4).
+        NSMutableDictionary<NSString *, NSString *> *setUnits = [NSMutableDictionary new];
+        BOOL (^replace)(NSString *, NSString *, NSDictionary *, NSString *, NSString **) =
+            ^BOOL(NSString *path, NSString *source, NSDictionary *expected, NSString *set, NSString **e) {
+                NSString *backupFile = nil, *unit = setUnits[set];
+                if (!wq_write_from_file_keeping(path, source, expected, &unit, &backupFile, e)) return NO;
+                if (unit) setUnits[set] = unit;
+                NSDictionary *now = wq_file_version(path);
+                if (backupFile && now) {
+                    if (!created[set]) created[set] = [NSMutableArray new];
+                    [created[set] addObject:@[path, now, backupFile]];
+                }
+                return YES;
+            };
         for (NSNumber *index in wq_sqlite_family_order(sources)) {
             NSString *source = sources[index.unsignedIntegerValue];
             NSString *e = nil;
-            NSString *existing = [dir stringByAppendingPathComponent:source.lastPathComponent];
             NSDictionary *expected = versions[source];
-            BOOL ok;
+            BOOL ok = NO, isNew = NO;
             NSString *name = source.lastPathComponent;
             NSString *set = wq_sqlite_family_base(name).lowercaseString;
+            BOOL companion = wq_sqlite_is_companion(name);
             if (failedSets[set]) {
                 e = wq_sqlite_family_skipped_text(failedSets[set]);
-                ok = NO;
-            } else if (WQSQLiteCompanionNameForMoved(name, set, movedSets[set])) {
-                name = WQSQLiteCompanionNameForMoved(name, set, movedSets[set]);
-                struct stat taken;
-                if ([claimed containsObject:name.lowercaseString] || wq_stat([dir stringByAppendingPathComponent:name], &taken)) {
-                    e = wq_sqlite_family_skipped_text(movedSets[set]);
-                    ok = NO;
+            } else if (companion && importedAs[set]) {
+                NSString *target = WQSQLiteCompanionNameForMoved(name, set, importedAs[set]) ?: name;
+                if ([target isEqualToString:name] && expected && ![claimed containsObject:name.lowercaseString]) {
+                    // The database was replaced under its own name, and so is this file.
+                    ok = replace([dir stringByAppendingPathComponent:name], source, expected, set, &e);
+                    if (ok) replaced++;
                 } else {
-                    [claimed addObject:name.lowercaseString];
-                    ok = wq_create_file_from([dir stringByAppendingPathComponent:name], source, &e);
-                    if (ok) renamed++;
+                    struct stat taken;
+                    name = target;
+                    if (wq_stat([dir stringByAppendingPathComponent:name], &taken)) {
+                        e = wq_sqlite_family_skipped_text(importedAs[set]);
+                    } else {
+                        ok = wq_create_file_from([dir stringByAppendingPathComponent:name], source, &e);
+                        isNew = ok;
+                        if (ok && ![name isEqualToString:source.lastPathComponent]) renamed++;
+                    }
                 }
+                [claimed addObject:name.lowercaseString];
             } else if (expected && ![claimed containsObject:name.lowercaseString]) {
-                ok = wq_write_from_file_if_unchanged(existing, source, expected, &e);
+                NSString *path = [dir stringByAppendingPathComponent:name];
+                e = wq_sqlite_import_refusal(path, incoming);
+                ok = !e && replace(path, source, expected, set, &e);
                 [claimed addObject:name.lowercaseString];
                 if (ok) replaced++;
+                if (ok && !companion) importedAs[set] = name;
             } else {
-                name = wq_free_name_in(dir, source.lastPathComponent, claimed);
-                ok = name && wq_create_file_from([dir stringByAppendingPathComponent:name], source, &e);
-                if (ok && ![name isEqualToString:source.lastPathComponent]) {
-                    renamed++;
-                    if ([source.lastPathComponent.lowercaseString isEqualToString:set]) movedSets[set] = name;
-                }
+                name = companion ? wq_free_name_in(dir, source.lastPathComponent, claimed)
+                                 : wq_free_family_name_in(dir, source.lastPathComponent, claimed);
+                if (name && companion) e = wq_sqlite_import_refusal([dir stringByAppendingPathComponent:name], incoming);
+                ok = name && !e && wq_create_file_from([dir stringByAppendingPathComponent:name], source, &e);
+                isNew = ok;
+                if (ok && ![name isEqualToString:source.lastPathComponent]) renamed++;
+                if (ok && !companion) importedAs[set] = name;
+            }
+            if (isNew) {
+                NSString *path = [dir stringByAppendingPathComponent:name];
+                if (!created[set]) created[set] = [NSMutableArray new];
+                [created[set] addObject:@[path, wq_item_identity(path) ?: @{}]];
             }
             [NSFileManager.defaultManager removeItemAtPath:source error:nil];
-            if (ok) done++;
-            else {
-                if (!failedSets[set]) failedSets[set] = name;
-                if (!first) first = [NSString stringWithFormat:@"%@: %@", source.lastPathComponent, e ?: @"no free name"];
+            if (ok) { done++; continue; }
+            if (!failedSets[set]) failedSets[set] = name ?: source.lastPathComponent;
+            if (!first) first = [NSString stringWithFormat:@"%@: %@", source.lastPathComponent, e ?: @"no free name"];
+            // A companion failed after its database went in: take the set's
+            // new files back and write replaced ones back from their backups,
+            // rather than leave a database that looks complete but lacks the
+            // rows in this file (or reads another database's -wal).
+            if (companion && created[set].count) {
+                for (NSArray *entry in created[set].reverseObjectEnumerator) {
+                    if (entry.count == 3) {
+                        NSString *undoError = nil;
+                        BOOL back = wq_write_from_file_if_unchanged(entry[0], entry[2], entry[1], &undoError);
+                        wq_log(@"import: %@ written back from %@: %@", entry[0], entry[2], back ? @"OK" : undoError ?: @"failed");
+                        if (back) { withdrawn++; done--; replaced--; }
+                    } else if (wq_withdraw_created(entry[0], [entry[1] count] ? entry[1] : nil)) { withdrawn++; done--; }
+                }
+                [created removeObjectForKey:set];
             }
         }
+        if (withdrawn) wq_log(@"import: %lu files of incomplete SQLite sets taken back or written back", (unsigned long)withdrawn);
         wq_log(@"import: %lu of %lu files into %@ (%lu replaced, %lu renamed)", (unsigned long)done, (unsigned long)sources.count,
                dir, (unsigned long)replaced, (unsigned long)renamed);
         if (done < sources.count) {
@@ -4254,7 +5912,7 @@ static NSString *wq_free_name_in(NSString *dir, NSString *name, NSMutableSet<NSS
             }
             if (scoped) [url stopAccessingSecurityScopedResource];
             wq_log(@"import folder: %@ -> %@/%@: %@", url.path, dir, name, ok ? @"OK" : e);
-            if (!ok) { *error = [NSString stringWithFormat:@"%@: %@", url.lastPathComponent, e ?: @"failed"]; return NO; }
+            if (!ok) { *error = [NSString stringWithFormat:@"%@: %@", url.lastPathComponent, e ?: WQLocalized(@"failed")]; return NO; }
             if (![name isEqualToString:url.lastPathComponent]) [renamed addObject:name];
         }
         if (renamed.count)
@@ -4273,20 +5931,49 @@ static NSString *wq_free_name_in(NSString *dir, NSString *name, NSMutableSet<NSS
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         struct stat st;
         BOOL exists = wq_stat(dest, &st);
+        // The version the user is asked about: a file that changes after the
+        // question is refused rather than overwritten (as for several files).
+        NSDictionary *confirmed = exists ? wq_file_version(dest) : nil;
+        NSSet<NSString *> *incoming = [NSSet setWithObject:source.lastPathComponent.lowercaseString];
+        // Left-over -wal or -journal of an earlier database by this name:
+        // the file goes in under a free name, as Keep Both does.
+        BOOL leftover = !exists && wq_sqlite_import_refusal(dest, incoming) != nil;
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (leftover) {
+                [self importFiles:@[source] into:dest.stringByDeletingLastPathComponent replacing:nil];
+                return;
+            }
             if (!exists) {
                 [self runIO:^BOOL(NSString **error) {
+                    NSString *refusal = wq_sqlite_import_refusal(dest, incoming);
+                    if (refusal) { if (error) *error = refusal; cleanup(); return NO; }
                     BOOL ok = wq_create_file_from(dest, source, error);
                     cleanup();
                     return ok;
                 } failure:WQLocalizedNullable(@"Import failed")];
                 return;
             }
-            UIAlertController *alert = wq_alert_controller(@"Replace existing file?", WQLocalizedFormat(@"%@ already exists. It is backed up before being replaced.", dest), UIAlertControllerStyleAlert);
+            if (!confirmed) {
+                // What is there can't be identified (it is no regular file,
+                // or can't be read), so "replace the file you were asked
+                // about" can't be kept. No Replace then, which wrote over
+                // whatever was there: the import keeps both, or is dropped.
+                UIAlertController *keep = wq_alert_controller(@"Replace existing file?",
+                    WQVerbatim([NSString stringWithFormat:@"%@\n\n%@", dest, WQLocalized(@"The file can't be read.")]), UIAlertControllerStyleAlert);
+                [keep addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, ^(UIAlertAction *__unused a) { cleanup(); })];
+                [keep addAction:wq_alert_action(@"Keep Both", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+                    [self importFiles:@[source] into:dest.stringByDeletingLastPathComponent replacing:nil];
+                })];
+                [self presentViewController:keep animated:YES completion:nil];
+                return;
+            }
+            UIAlertController *alert = wq_alert_controller(@"Replace existing file?", WQVerbatim(WQLocalizedFormat(@"%@ already exists. It is backed up before being replaced.", dest)), UIAlertControllerStyleAlert);
             [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, ^(UIAlertAction *__unused a) { cleanup(); })];
             [alert addAction:wq_alert_action(@"Replace", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused a) {
                 [self runIO:^BOOL(NSString **error) {
-                    BOOL ok = wq_write_from_file(dest, source, error);
+                    NSString *refusal = wq_sqlite_import_refusal(dest, incoming);
+                    if (refusal) { if (error) *error = refusal; cleanup(); return NO; }
+                    BOOL ok = wq_write_from_file_if_unchanged(dest, source, confirmed, error);
                     cleanup();
                     return ok;
                 } failure:WQLocalizedNullable(@"Import failed")];
@@ -4395,7 +6082,7 @@ static NSString *const kSystemGroupRoot = @"/private/var/containers/Shared/Syste
         NSString *path = [kSystemGroupRoot stringByAppendingPathComponent:name];
         struct stat st;
         if (lstat(path.fileSystemRepresentation, &st) != 0) {
-            wq_alert(self, @"Not found", path);
+            wq_alert(self, @"Not found", WQVerbatim(path));
             return;
         }
         [self.navigationController pushViewController:[[WQDirViewController alloc] initWithPath:path title:nil] animated:YES];
@@ -4436,7 +6123,7 @@ static NSString *const kSystemGroupRoot = @"/private/var/containers/Shared/Syste
 {
     NSDictionary *info = NSBundle.mainBundle.infoDictionary;
     return WQLocalizedFormat(@"NVD Files %@ (%@)\n%@\n\n%@",
-            info[@"CFBundleShortVersionString"] ?: @"?", info[@"CFBundleVersion"] ?: @"?", wq_device_line(), wq_log_text());
+            info[@"CFBundleShortVersionString"] ?: @"?", wq_app_build_tag(), wq_device_line(), wq_log_text());
 }
 
 - (void)viewWillAppear:(BOOL)animated
@@ -4539,10 +6226,19 @@ static void wq_trace_navigation_bar(UINavigationController *nav, NSString *when)
 
 // Adds a Home button next to Back on screens two or more levels deep. Editors
 // guard Back, Home and the interactive edge swipe through WQUnsavedEditing.
-@interface WQNavigationController : UINavigationController <UINavigationControllerDelegate, UIGestureRecognizerDelegate>
+@interface WQNavigationController : UINavigationController <UINavigationControllerDelegate, UIGestureRecognizerDelegate, UIAdaptivePresentationControllerDelegate>
 - (void)goHome;
+- (BOOL)wq_isOtherTab;
 - (BOOL)wq_confirmLeavingEditorForHome;
+- (UIViewController<WQUnsavedEditing> *)wq_editorToAskBeforeHomeSkipping:(NSHashTable *)asked;
+// Every editor with unsaved changes asks (as for Home), then `done`.
+- (void)wq_confirmClosingThen:(void (^)(void))done;
 @end
+
+// Windows (#121), defined with the tab controller.
+static void wq_windows_stack_changed(UINavigationController *nav);
+static UIBarButtonItem *wq_windows_bar_item(void);
+static BOOL wq_windows_reopen(UIViewController *startScreen);
 
 @implementation WQNavigationController
 
@@ -4575,17 +6271,50 @@ static void wq_trace_navigation_bar(UINavigationController *nav, NSString *when)
     BOOL toolbar = [vc isKindOfClass:WQDirViewController.class] && [(WQDirViewController *)vc wq_wantsToolbar];
     [nav setToolbarHidden:!toolbar animated:animated];
     NSUInteger depth = [nav.viewControllers indexOfObject:vc];
-    if (depth == NSNotFound || depth < 2) {
-        if (vc.navigationItem.leftBarButtonItem.tag == 0x484f4d45) vc.navigationItem.leftBarButtonItem = nil;
+    static const NSInteger kHomeTag = 0x484f4d45;   // "HOME"
+    NSArray<UIBarButtonItem *> *left = vc.navigationItem.leftBarButtonItems ?: @[];
+    NSUInteger homeAt = [left indexOfObjectPassingTest:^BOOL(UIBarButtonItem *item, NSUInteger __unused i, BOOL *__unused stop) {
+        return item.tag == kHomeTag;
+    }];
+    // Windows (#121) on every tab of the new design, not only in the windows
+    // themselves: Tools → Apps on Home switches to the Apps tab, and the other
+    // windows must stay one tap away there too. Always first on the left, so
+    // it is in one place on every screen. Sheets (Settings) have no tab bar
+    // controller.
+    BOOL windows = wq_windows_available() && self.tabBarController != nil;
+    // On every screen above a tab's start, so it is always in the same place:
+    // on iPhone the tab bar is hidden while browsing.
+    if (depth == NSNotFound || depth < 1) {
+        if (homeAt != NSNotFound) {
+            NSMutableArray *kept = [left mutableCopy];
+            [kept removeObjectAtIndex:homeAt];
+            left = kept;
+            vc.navigationItem.leftBarButtonItems = kept.count ? kept : nil;
+        }
+        if (depth == 0 && windows && !left.count)
+            vc.navigationItem.leftBarButtonItems = @[wq_windows_bar_item()];
         return;
     }
-    if (vc.navigationItem.leftBarButtonItem) return;
+    if (homeAt != NSNotFound) return;
+    // On iOS 15 an editor's own Back button (wq_set_back_action) is already
+    // on the left: Home goes next to it. Any other left button stays alone.
+    BOOL ownBack = left.count == 1 && left.firstObject.tag == kWQBackActionItemTag;
+    if (left.count && !ownBack) return;
     UIBarButtonItem *home = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"house"]
                                                              style:UIBarButtonItemStylePlain target:self action:@selector(goHome)];
-    home.tag = 0x484f4d45;   // "HOME"
+    home.tag = kHomeTag;
     home.accessibilityLabel = WQLocalizedNullable(@"Home");
-    vc.navigationItem.leftItemsSupplementBackButton = YES;
-    vc.navigationItem.leftBarButtonItem = home;
+    NSArray<UIBarButtonItem *> *items = windows ? @[wq_windows_bar_item(), home] : @[home];
+    if (ownBack) {
+        vc.navigationItem.leftBarButtonItems = [@[left.firstObject] arrayByAddingObjectsFromArray:items];
+    } else {
+        // On the Home tab's first folder Back leads to the start screen too:
+        // Home alone. Swiping back still works (gestureRecognizerShouldBegin).
+        BOOL backIsHome = depth == 1 && !self.wq_isOtherTab;
+        vc.navigationItem.hidesBackButton = backIsHome;
+        vc.navigationItem.leftItemsSupplementBackButton = !backIsHome;
+        vc.navigationItem.leftBarButtonItems = items;
+    }
 }
 
 // On iOS 27 beta 5 / public beta 3 (24A5408d), the blurred band under the
@@ -4614,6 +6343,13 @@ static void wq_pass_through_edge_effects(UIView *root)
 {
     (void)animated;
     wq_pass_through_edge_effects(vc.view);
+    wq_windows_stack_changed(nav);
+    // iOS 26 adds a back swipe from anywhere on the screen. It doesn't come
+    // through gestureRecognizerShouldBegin (its delegate is UIKit's own), so
+    // it could leave an editor without the unsaved-changes question: off on
+    // editor screens, where the edge swipe and Back still ask.
+    if (@available(iOS 26.0, *))
+        self.interactiveContentPopGestureRecognizer.enabled = ![vc conformsToProtocol:@protocol(WQUnsavedEditing)];
 #if WQ_TOUCH_TRACE
     wq_trace_navigation_bar(nav, [NSString stringWithFormat:@"shown %@ \"%@\"", NSStringFromClass(vc.class), vc.title ?: @""]);
 #else
@@ -4636,19 +6372,111 @@ static void wq_pass_through_edge_effects(UIView *root)
 // editor holding unsaved changes on top, ask first, as Back and Home do.
 - (BOOL)wq_confirmLeavingEditorForHome
 {
-    UIViewController<WQUnsavedEditing> *top = (UIViewController<WQUnsavedEditing> *)self.topViewController;
-    if (![top conformsToProtocol:@protocol(WQUnsavedEditing)] || !top.wq_needsLeaveConfirmation) return NO;
+    if (![self wq_editorToAskBeforeHomeSkipping:nil]) return NO;
     [self goHome];
     return YES;
 }
 
+// The screen nearest the top, above the first one, that has unsaved changes
+// or a save under way. Not only the top one: a plist's or database's nested
+// screens say "nothing to confirm", because Back from them keeps the edits
+// with the screen below. Going Home removes that screen too.
+- (UIViewController<WQUnsavedEditing> *)wq_editorToAskBeforeHomeSkipping:(NSHashTable *)asked
+{
+    UIViewController *root = self.viewControllers.firstObject;
+    for (UIViewController *vc in self.viewControllers.reverseObjectEnumerator) {
+        if (vc == root) break;
+        if (![vc conformsToProtocol:@protocol(WQUnsavedEditing)] || [asked containsObject:vc]) continue;
+        UIViewController<WQUnsavedEditing> *editor = (UIViewController<WQUnsavedEditing> *)vc;
+        if (editor.wq_needsLeaveConfirmation) return editor;
+    }
+    return nil;
+}
+
 - (void)goHome
 {
-    UIViewController<WQUnsavedEditing> *top = (UIViewController<WQUnsavedEditing> *)self.topViewController;
+    [self wq_goHomeHavingAsked:[NSHashTable weakObjectsHashTable]];
+}
+
+// A tab other than Home (Apps, Clean, Backups): its own start is not Home.
+- (BOOL)wq_isOtherTab
+{
+    UITabBarController *tabs = self.tabBarController;
+    return tabs && tabs.viewControllers.count && tabs.viewControllers.firstObject != self;
+}
+
+// Each screen that has something to lose is brought to the front and asks,
+// from the top down; Home happens once none is left. A screen is asked once,
+// so one that still reports changes after "Discard" can't loop.
+// Presented as a sheet (Settings): swiping it down would close every screen
+// on it, an editor with unsaved changes or a save under way included.
+- (BOOL)presentationControllerShouldDismiss:(UIPresentationController *)presentationController
+{
+    return ![self wq_editorToAskBeforeHomeSkipping:nil];
+}
+
+- (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)presentationController
+{
+    [self wq_dismissSheetHavingAsked:[NSHashTable weakObjectsHashTable]];
+}
+
+- (void)wq_dismissSheetHavingAsked:(NSHashTable *)asked
+{
+    UIViewController<WQUnsavedEditing> *editor = [self wq_editorToAskBeforeHomeSkipping:asked];
+    if (!editor) { [self dismissViewControllerAnimated:YES completion:nil]; return; }
+    [asked addObject:editor];
     __weak typeof(self) weakSelf = self;
-    void (^home)(void) = ^{ [weakSelf popToRootViewControllerAnimated:YES]; };
-    if ([top conformsToProtocol:@protocol(WQUnsavedEditing)]) [top confirmLeaveThen:home];
-    else home();
+    void (^ask)(void) = ^{
+        [editor confirmLeaveThen:^{ [weakSelf wq_dismissSheetHavingAsked:asked]; }];
+    };
+    if (self.topViewController == editor) { ask(); return; }
+    [self popToViewController:editor animated:NO];
+    dispatch_async(dispatch_get_main_queue(), ask);
+}
+
+- (void)wq_confirmClosingThen:(void (^)(void))done
+{
+    [self wq_confirmClosingHavingAsked:[NSHashTable weakObjectsHashTable] then:done];
+}
+
+- (void)wq_confirmClosingHavingAsked:(NSHashTable *)asked then:(void (^)(void))done
+{
+    UIViewController<WQUnsavedEditing> *editor = [self wq_editorToAskBeforeHomeSkipping:asked];
+    if (!editor) { done(); return; }
+    [asked addObject:editor];
+    __weak typeof(self) weakSelf = self;
+    void (^ask)(void) = ^{
+        [editor confirmLeaveThen:^{ [weakSelf wq_confirmClosingHavingAsked:asked then:done]; }];
+    };
+    if (self.topViewController == editor) { ask(); return; }
+    [self popToViewController:editor animated:NO];
+    dispatch_async(dispatch_get_main_queue(), ask);
+}
+
+- (void)wq_goHomeHavingAsked:(NSHashTable *)asked
+{
+    UIViewController<WQUnsavedEditing> *editor = [self wq_editorToAskBeforeHomeSkipping:asked];
+    if (!editor) {
+        [self popToRootViewControllerAnimated:YES];
+        // Apps, Clean and Backups: on to the Home tab, back at its start screen.
+        UITabBarController *tabs = self.tabBarController;
+        WQNavigationController *home = (WQNavigationController *)tabs.viewControllers.firstObject;
+        if (self.wq_isOtherTab && [home isKindOfClass:WQNavigationController.class]) {
+            tabs.selectedViewController = home;
+            [home goHome];
+        }
+        return;
+    }
+    [asked addObject:editor];
+    __weak typeof(self) weakSelf = self;
+    void (^ask)(void) = ^{
+        [editor confirmLeaveThen:^{ [weakSelf wq_goHomeHavingAsked:asked]; }];
+    };
+    if (self.topViewController == editor) { ask(); return; }
+    // The screens above it hold no changes of their own: leaving them is what
+    // Back does. Its question can only be shown once it is in front.
+    [self popToViewController:editor animated:NO];
+    dispatch_async(dispatch_get_main_queue(), ask);
 }
 
 @end
@@ -4834,8 +6662,8 @@ static NSString *wq_deleted_place(NSString *original)
 
 - (void)restore:(WQDeletedItem *)item
 {
-    UIAlertController *alert = wq_alert_controller(@"Restore", WQLocalizedFormat(@"Put %@ back in\n%@?",
-        item.originalPath.lastPathComponent, item.originalPath.stringByDeletingLastPathComponent), UIAlertControllerStyleAlert);
+    UIAlertController *alert = wq_alert_controller(@"Restore", WQVerbatim(WQLocalizedFormat(@"Put %@ back in\n%@?",
+        item.originalPath.lastPathComponent, item.originalPath.stringByDeletingLastPathComponent)), UIAlertControllerStyleAlert);
     [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
     [alert addAction:wq_alert_action(@"Restore", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
         dispatch_async(wq_io(), ^{
@@ -4891,7 +6719,7 @@ static NSString *wq_deleted_place(NSString *original)
 
 #define kWQLanguagePref WQLanguageDefaultsKey
 
-// The language picked in WQ Files, or nil for the device's.
+// The language picked in NVD Files, or nil for the device's.
 static NSString *wq_chosen_language(void)
 {
     NSString *code = [NSUserDefaults.standardUserDefaults stringForKey:kWQLanguagePref];
@@ -4954,9 +6782,9 @@ static UIImage *wq_language_flag(NSString *code)
     return image;
 }
 
-// iOS only offers Settings → WQ Files → Language when the device has more
-// than one preferred language, so WQ Files has its own list, built from the
-// languages the app ships. The choice takes effect when WQ Files restarts:
+// iOS only offers Settings → NVD Files → Language when the device has more
+// than one preferred language, so NVD Files has its own list, built from the
+// languages the app ships. The choice takes effect when NVD Files restarts:
 // WQLocalized reads the picked language's table itself, and the AppleLanguages
 // default makes iOS use it too (system buttons, right-to-left layout). Inside
 // LiveContainer iOS doesn't apply that default, so the table is what counts
@@ -5148,7 +6976,13 @@ static NSAttributedString *wq_release_notes_attributed(NSString *markdown)
         style.alignment = NSTextAlignmentLeft;
         style.paragraphSpacing = 8;
         NSString *bullet = nil;
-        if ([line hasPrefix:@"## "]) {
+        if ([line hasPrefix:@"### "]) {
+            line = [line substringFromIndex:4];
+            font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+            UIFontDescriptor *d = [font.fontDescriptor fontDescriptorWithSymbolicTraits:UIFontDescriptorTraitBold];
+            if (d) font = [UIFont fontWithDescriptor:d size:0];
+            style.paragraphSpacingBefore = 10;
+        } else if ([line hasPrefix:@"## "]) {
             line = [line substringFromIndex:3];
             font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
             style.paragraphSpacingBefore = 14;
@@ -5478,6 +7312,8 @@ static UIBarButtonItem *wq_recent_bar_button(UIViewController *host)
 }
 
 @interface WQFavoritesViewController : UITableViewController
+// Opens in Edit mode, to change the order (Home's Edit Order…).
+@property (nonatomic) BOOL startsEditing;
 @end
 
 @implementation WQFavoritesViewController {
@@ -5493,7 +7329,38 @@ static UIBarButtonItem *wq_recent_bar_button(UIViewController *host)
 {
     [super viewWillAppear:animated];
     self.title = WQLocalized(@"Favorites");
+    self.navigationItem.rightBarButtonItem = self.editButtonItem;
     [self reloadFavorites];
+    if (_startsEditing) {
+        _startsEditing = NO;
+        [self setEditing:YES animated:NO];
+    }
+}
+
+// Issue #123: drag to change the order; it is saved as soon as a row lands.
+- (BOOL)tableView:(UITableView *)tableView canMoveRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    return _favorites.count > 1;
+}
+
+- (void)tableView:(UITableView *)tableView moveRowAtIndexPath:(NSIndexPath *)from toIndexPath:(NSIndexPath *)to
+{
+    if (!wq_move_favorite((NSUInteger)from.row, (NSUInteger)to.row)) [tableView reloadData];
+    _favorites = wq_favorites();
+}
+
+- (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    if (style != UITableViewCellEditingStyleDelete || (NSUInteger)indexPath.row >= _favorites.count) return;
+    wq_set_favorite(_favorites[(NSUInteger)indexPath.row][@"path"], nil, NO, NO);
+    _favorites = wq_favorites();
+    [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+    if (!_favorites.count) [self setEditing:NO animated:YES];
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForDeleteConfirmationButtonForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    return WQLocalized(@"Remove from Favorites");
 }
 
 - (void)reloadFavorites
@@ -5530,6 +7397,7 @@ static UIBarButtonItem *wq_recent_bar_button(UIViewController *host)
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (tableView.isEditing) return;
     NSDictionary *favorite = _favorites[(NSUInteger)indexPath.row];
     NSString *path = favorite[@"path"];
     dispatch_async(wq_io(), ^{
@@ -5560,6 +7428,26 @@ static UIBarButtonItem *wq_recent_bar_button(UIViewController *host)
     return config;
 }
 
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath point:(CGPoint)point
+{
+    if ((NSUInteger)indexPath.row >= _favorites.count) return nil;
+    NSString *path = _favorites[(NSUInteger)indexPath.row][@"path"];
+    if (![path isKindOfClass:NSString.class]) return nil;
+    __weak typeof(self) weakSelf = self;
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
+                                                    actionProvider:^UIMenu *(NSArray<UIMenuElement *> *__unused suggested) {
+        UIAction *copy = [UIAction actionWithTitle:WQLocalizedNullable(@"Copy Path") image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil
+                                           handler:^(UIAction *__unused a) { UIPasteboard.generalPasteboard.string = path; }];
+        UIAction *remove = [UIAction actionWithTitle:WQLocalized(@"Remove from Favorites") image:[UIImage systemImageNamed:@"star.slash"] identifier:nil
+                                             handler:^(UIAction *__unused a) {
+            wq_set_favorite(path, nil, NO, NO);
+            [weakSelf reloadFavorites];
+        }];
+        remove.attributes = UIMenuElementAttributesDestructive;
+        return [UIMenu menuWithChildren:@[copy, remove]];
+    }];
+}
+
 @end
 
 #pragma mark - WQ Prism UI
@@ -5586,6 +7474,8 @@ static NSArray<UIColor *> *WQPrismTone(NSString *tone)
 
 @interface WQPrismGlassView : UIView
 @property (nonatomic, readonly) UIView *contentView;
+// Flow and Minimal Home: the hero drops the blur and uses its own color.
+@property (nonatomic, strong, nullable) UIColor *plainBackground;
 - (instancetype)initWithRadius:(CGFloat)radius;
 @end
 
@@ -5595,7 +7485,14 @@ static NSArray<UIColor *> *WQPrismTone(NSString *tone)
 
 - (void)themeChanged
 {
-    self.backgroundColor = wq_theme_card() ?: [UIColor colorWithWhite:0.42 alpha:0.055];
+    self.backgroundColor = _plainBackground ?: wq_theme_card() ?: [UIColor colorWithWhite:0.42 alpha:0.055];
+}
+
+- (void)setPlainBackground:(UIColor *)color
+{
+    _plainBackground = color;
+    _effect.hidden = color != nil;
+    [self themeChanged];
 }
 
 - (instancetype)initWithRadius:(CGFloat)radius
@@ -5631,10 +7528,18 @@ static NSArray<UIColor *> *WQPrismTone(NSString *tone)
             [_contentView.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
         ]];
         [self updateBorder];
-        [self registerForTraitChanges:@[UITraitUserInterfaceStyle.class, UITraitDisplayScale.class]
-                           withAction:@selector(updateBorder)];
+        if (@available(iOS 17.0, *))
+            [self registerForTraitChanges:@[UITraitUserInterfaceStyle.class, UITraitDisplayScale.class]
+                               withAction:@selector(updateBorder)];
     }
     return self;
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previous
+{
+    [super traitCollectionDidChange:previous];
+    if (previous && (previous.userInterfaceStyle != self.traitCollection.userInterfaceStyle ||
+                     previous.displayScale != self.traitCollection.displayScale)) [self updateBorder];
 }
 
 - (void)updateBorder
@@ -5719,7 +7624,48 @@ static NSArray<UIColor *> *WQPrismTone(NSString *tone)
                       compact:(BOOL)compact;
 @end
 
+// Cap the brightness under white text, including for a custom Card Color.
+static UIColor *WQCardShade(UIColor *color, CGFloat strength)
+{
+    CGFloat r = 0, g = 0, b = 0;
+    [color getRed:&r green:&g blue:&b alpha:NULL];
+    CGFloat luminanceBound = 0.2126 * r * r + 0.7152 * g * g + 0.0722 * b * b;
+    CGFloat scale = strength * MIN(1, sqrt(0.14 / MAX(0.01, luminanceBound)));
+    return [UIColor colorWithRed:r * scale green:g * scale blue:b * scale alpha:1];
+}
+
+// Flow's wave lines, for a w × h card (left to right; mirror for RTL).
+// The caller owns the returned path and releases it after assigning it to a layer.
+static CGPathRef WQCreateFlowWavesPath(CGFloat w, CGFloat h)
+{
+    UIBezierPath *lines = [UIBezierPath bezierPath];
+    for (NSInteger i = 0; i < 14; i++) {
+        [lines moveToPoint:CGPointMake(w * (0.40 + 0.018 * i), h * 1.28)];
+        [lines addCurveToPoint:CGPointMake(w * (1.03 + 0.008 * i), -h * 0.23)
+                 controlPoint1:CGPointMake(w * (0.79 + 0.008 * i), h * (1.02 - 0.07 * i))
+                 controlPoint2:CGPointMake(w * (0.61 + 0.018 * i), h * (-0.49 + 0.07 * i))];
+    }
+    return CGPathCreateCopy(lines.CGPath);
+}
+
+// Flow's card background, also used by the hero.
+static UIColor *WQFlowCardBackground(void)
+{
+    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
+        return t.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithRed:0.085 green:0.12 blue:0.18 alpha:1]
+                                                                : [UIColor colorWithWhite:0.99 alpha:1];
+    }];
+}
+
+// Flow on a tall screen (iPad in portrait): taller cards, so Home fills the
+// screen as the Default layout's cards do. Set by Home before it makes cards.
+static BOOL gWQTallHome;
+
 @implementation WQPrismCardView {
+    WQHomeLayout _layout;
+    UIImageView *_symbol;
+    CAShapeLayer *_waves;
+    CALayer *_separator;
     WQPrismGlassView *_glass;
     WQPrismIconTile *_icon;
     UIImageView *_chevron;
@@ -5727,12 +7673,152 @@ static NSArray<UIColor *> *WQPrismTone(NSString *tone)
     NSString *_tone;
 }
 
+- (void)traitCollectionDidChange:(UITraitCollection *)previous
+{
+    [super traitCollectionDidChange:previous];
+    if (previous && previous.userInterfaceStyle != self.traitCollection.userInterfaceStyle) [self updateTint];
+}
+
+- (void)configureHorizontalCard:(NSString *)symbol compact:(BOOL)compact
+{
+    BOOL flow = _layout == WQHomeLayoutFlow;
+    BOOL toolButton = flow && compact;
+    CGFloat iconSize = compact ? 22 : 26;
+    BOOL minimalTool = !flow && compact;
+    _symbol = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:symbol]];
+    _symbol.contentMode = UIViewContentModeScaleAspectFit;
+    _symbol.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:_symbol];
+    _titleLabel.numberOfLines = 0;
+    _titleLabel.adjustsFontSizeToFitWidth = NO;
+    _metaLabel.hidden = toolButton;
+    UIStackView *labels = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _metaLabel]];
+    labels.axis = UILayoutConstraintAxisVertical;
+    labels.spacing = 3;
+    labels.userInteractionEnabled = NO;
+    labels.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:labels];
+    CGFloat inset = flow ? (compact ? 12 : 18) : 10;
+    CGFloat trailing = compact ? (minimalTool ? 32 : 12) : 48;
+    [NSLayoutConstraint activateConstraints:@[
+        [_symbol.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:inset],
+        [_symbol.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [_symbol.widthAnchor constraintEqualToConstant:iconSize],
+        [_symbol.heightAnchor constraintEqualToConstant:iconSize],
+        [labels.leadingAnchor constraintEqualToAnchor:_symbol.trailingAnchor constant:12],
+        [labels.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-trailing],
+        [labels.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [labels.topAnchor constraintGreaterThanOrEqualToAnchor:self.topAnchor constant:12],
+        [self.heightAnchor constraintGreaterThanOrEqualToConstant:flow ? (compact ? (gWQTallHome ? 76 : 52) : (gWQTallHome ? 132 : 86))
+                                                                       : (gWQTallHome ? 88 : 68)],
+    ]];
+    if (_moreButton) {
+        [NSLayoutConstraint activateConstraints:@[
+            [_moreButton.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+            [_moreButton.widthAnchor constraintEqualToConstant:44],
+            [_moreButton.heightAnchor constraintEqualToConstant:44],
+            flow ? [_moreButton.topAnchor constraintEqualToAnchor:self.topAnchor]
+                 : [_moreButton.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        ]];
+    }
+    if (flow) {
+        self.layer.cornerRadius = compact ? 14 : 18;
+        self.layer.borderWidth = 0.5;
+        self.clipsToBounds = YES;
+        [self.layer insertSublayer:_tint atIndex:0];
+        if (!compact) {
+            _waves = [CAShapeLayer layer];
+            _waves.fillColor = nil;
+            _waves.lineWidth = 0.85;
+            [_tint addSublayer:_waves];
+        }
+    } else {
+        if (minimalTool) {
+            _chevron = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.forward"]];
+            _chevron.tintColor = UIColor.secondaryLabelColor;
+            _chevron.translatesAutoresizingMaskIntoConstraints = NO;
+            _chevron.contentMode = UIViewContentModeScaleAspectFit;
+            [self addSubview:_chevron];
+            [NSLayoutConstraint activateConstraints:@[
+                [_chevron.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-6],
+                [_chevron.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+                [_chevron.widthAnchor constraintEqualToConstant:12],
+                [_chevron.heightAnchor constraintEqualToConstant:14],
+            ]];
+        }
+        _separator = [CALayer layer];
+        [self.layer addSublayer:_separator];
+    }
+}
+
+- (void)updateHorizontalColors
+{
+    BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+    BOOL colored = wq_colored_cards();
+    UIColor *accent = [wq_theme_accent() resolvedColorWithTraitCollection:self.traitCollection];
+    UIColor *picked = wq_card_color();
+    UIColor *tone = picked ?: WQPrismTone(_tone)[dark ? 0 : 1];
+    _moreButton.tintColor = UIColor.secondaryLabelColor;
+    UIColor *iconColor = _waves ? tone : (picked ?: accent);
+    _symbol.tintColor = _moreButton && colored ? iconColor : UIColor.labelColor;
+    UIColor *edge = [UIColor colorWithWhite:dark ? 1 : 0 alpha:0.14];
+    _separator.backgroundColor = edge.CGColor;
+    if (_layout != WQHomeLayoutFlow) return;
+    self.layer.borderColor = edge.CGColor;
+    self.backgroundColor = WQFlowCardBackground();
+    _tint.hidden = !_waves || !colored;
+    _tint.colors = @[(id)[tone colorWithAlphaComponent:0.02].CGColor,
+                     (id)[tone colorWithAlphaComponent:dark ? 0.28 : 0.16].CGColor];
+    _waves.strokeColor = [tone colorWithAlphaComponent:dark ? 0.38 : 0.30].CGColor;
+}
+
+- (void)layoutWaves
+{
+    CGFloat w = CGRectGetWidth(self.bounds), h = CGRectGetHeight(self.bounds);
+    BOOL rtl = self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+    _tint.startPoint = CGPointMake(rtl ? 1 : 0, 0.5);
+    _tint.endPoint = CGPointMake(rtl ? 0 : 1, 0.5);
+    if (CGSizeEqualToSize(_waves.bounds.size, self.bounds.size) && _waves.path &&
+        (_waves.transform.m11 < 0) == rtl) return;
+    _waves.bounds = self.bounds;
+    _waves.position = CGPointMake(w / 2, h / 2);
+    _waves.transform = CATransform3DMakeScale(rtl ? -1 : 1, 1, 1);
+    CGPathRef path = WQCreateFlowWavesPath(w, h);
+    _waves.path = path;
+    CGPathRelease(path);
+}
+
 - (void)updateTint
 {
+    if (_layout != WQHomeLayoutDefault) {
+        [self updateHorizontalColors];
+        return;
+    }
     _tint.hidden = !wq_colored_cards();
+    BOOL vivid = !_tint.hidden && wq_active_theme().vividCards;
+    _titleLabel.textColor = vivid ? UIColor.whiteColor : UIColor.labelColor;
+    _metaLabel.textColor = vivid ? [UIColor colorWithWhite:1 alpha:0.94] : UIColor.secondaryLabelColor;
+    _moreButton.tintColor = vivid ? UIColor.whiteColor : UIColor.tertiaryLabelColor;
+    _moreButton.backgroundColor = vivid ? [UIColor colorWithWhite:0 alpha:0.34] : UIColor.clearColor;
+    _moreButton.layer.cornerRadius = vivid ? 15 : 0;
+    _chevron.tintColor = vivid ? [UIColor colorWithWhite:1 alpha:0.85] : UIColor.quaternaryLabelColor;
     if (_tint.hidden) return;
     UIColor *picked = wq_card_color();
     NSArray<UIColor *> *colors = picked ? @[picked, picked] : WQPrismTone(_tone);
+    if (vivid) {
+        // Place the brightest color opposite the text, mirroring for RTL.
+        BOOL rtl = self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+        _tint.startPoint = CGPointMake(rtl ? 1 : 0, 1);
+        _tint.endPoint = CGPointMake(rtl ? 0 : 1, 0);
+        _tint.locations = @[@0, @0.56, @1];
+        _tint.colors = @[(id)WQCardShade(colors[1], 0.69).CGColor,
+                         (id)WQCardShade(colors[1], 1).CGColor,
+                         (id)[colors[0] colorWithAlphaComponent:1].CGColor];
+        return;
+    }
+    _tint.startPoint = CGPointMake(0, 0);
+    _tint.endPoint = CGPointMake(1, 1);
+    _tint.locations = @[@0, @0.45, @1];
     BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
     _tint.colors = @[(id)[colors[1] colorWithAlphaComponent:dark ? 0.34 : 0.22].CGColor,
                      (id)[colors[0] colorWithAlphaComponent:dark ? 0.12 : 0.08].CGColor,
@@ -5745,6 +7831,8 @@ static NSArray<UIColor *> *WQPrismTone(NSString *tone)
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _tint.frame = self.bounds;
+    if (_waves) [self layoutWaves];
+    if (_separator) _separator.frame = CGRectMake(0, CGRectGetHeight(self.bounds) - 0.5, CGRectGetWidth(self.bounds), 0.5);
     [CATransaction commit];
 }
 
@@ -5759,35 +7847,42 @@ static NSArray<UIColor *> *WQPrismTone(NSString *tone)
         self.layer.cornerRadius = compact ? 20 : 24;
         self.layer.cornerCurve = kCACornerCurveContinuous;
 
-        _glass = [[WQPrismGlassView alloc] initWithRadius:compact ? 20 : 24];
-        _glass.userInteractionEnabled = NO;
-        [self addSubview:_glass];
-        [NSLayoutConstraint activateConstraints:@[
-            [_glass.topAnchor constraintEqualToAnchor:self.topAnchor],
-            [_glass.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
-            [_glass.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
-            [_glass.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
-        ]];
+        _layout = wq_home_layout();
         _tone = [tone copy];
         _tint = [CAGradientLayer layer];
-        _tint.startPoint = CGPointMake(0.0, 0.0);
-        _tint.endPoint = CGPointMake(1.0, 1.0);
-        _tint.locations = @[@0.0, @0.45, @1.0];
-        _tint.cornerRadius = compact ? 20 : 24;
-        _tint.cornerCurve = kCACornerCurveContinuous;
-        [_glass.layer addSublayer:_tint];   // over the blur, under the content
-        [self updateTint];
+        if (_layout == WQHomeLayoutDefault) {
+            _glass = [[WQPrismGlassView alloc] initWithRadius:compact ? 20 : 24];
+            _glass.userInteractionEnabled = NO;
+            [self addSubview:_glass];
+            [NSLayoutConstraint activateConstraints:@[
+                [_glass.topAnchor constraintEqualToAnchor:self.topAnchor],
+                [_glass.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+                [_glass.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+                [_glass.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+            ]];
+            _tint.cornerRadius = compact ? 20 : 24;
+            _tint.cornerCurve = kCACornerCurveContinuous;
+            [_glass.layer addSublayer:_tint];   // over the blur, under the content
+        }
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateTint)
                                                    name:WQThemeChangedNotification object:nil];
-        [self registerForTraitChanges:@[UITraitUserInterfaceStyle.class] withAction:@selector(updateTint)];
+        if (@available(iOS 17.0, *))
+            [self registerForTraitChanges:@[UITraitUserInterfaceStyle.class] withAction:@selector(updateTint)];
 
-        _icon = [[WQPrismIconTile alloc] initWithSymbol:symbol tone:tone size:compact ? 30 : 36];
-        [self addSubview:_icon];
-
+        if (_layout == WQHomeLayoutDefault) {
+            _icon = [[WQPrismIconTile alloc] initWithSymbol:symbol tone:tone size:compact ? 30 : 36];
+            [self addSubview:_icon];
+        }
+        CGFloat titleSize = compact ? 13 : 15;
+        CGFloat metaSize = compact ? 9.5 : 10.5;
+        if (_layout != WQHomeLayoutDefault) {
+            titleSize = compact && _layout == WQHomeLayoutFlow ? 14 : 16;
+            metaSize = _layout == WQHomeLayoutMinimal ? 13 : 12;
+        }
         UIFont *titleFont = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleSubheadline]
-            scaledFontForFont:[UIFont systemFontOfSize:(compact ? 13.0 : 15.0) weight:UIFontWeightSemibold]];
+            scaledFontForFont:[UIFont systemFontOfSize:titleSize weight:UIFontWeightSemibold]];
         UIFont *metaFont = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleCaption1]
-            scaledFontForFont:[UIFont systemFontOfSize:(compact ? 9.5 : 10.5) weight:UIFontWeightRegular]];
+            scaledFontForFont:[UIFont systemFontOfSize:metaSize weight:UIFontWeightRegular]];
 
         _titleLabel = [UILabel new];
         _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -5800,7 +7895,7 @@ static NSArray<UIColor *> *WQPrismTone(NSString *tone)
         _titleLabel.adjustsFontSizeToFitWidth = YES;
         _titleLabel.minimumScaleFactor = 0.8;
         _titleLabel.userInteractionEnabled = NO;
-        [self addSubview:_titleLabel];
+        if (_layout == WQHomeLayoutDefault) [self addSubview:_titleLabel];
 
         _metaLabel = [UILabel new];
         _metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -5811,7 +7906,7 @@ static NSArray<UIColor *> *WQPrismTone(NSString *tone)
         _metaLabel.numberOfLines = 1;
         _metaLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
         _metaLabel.userInteractionEnabled = NO;
-        [self addSubview:_metaLabel];
+        if (_layout == WQHomeLayoutDefault) [self addSubview:_metaLabel];
 
         if (!compact) {
             _moreButton = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -5822,41 +7917,47 @@ static NSArray<UIColor *> *WQPrismTone(NSString *tone)
             _moreButton.accessibilityLabel = WQLocalizedNullable(@"More");
             [self addSubview:_moreButton];
 
-            _chevron = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right"]];
-            _chevron.translatesAutoresizingMaskIntoConstraints = NO;
-            _chevron.tintColor = UIColor.quaternaryLabelColor;
-            _chevron.image = [_chevron.image imageFlippedForRightToLeftLayoutDirection];
-            _chevron.userInteractionEnabled = NO;
-            [self addSubview:_chevron];
+            if (_layout == WQHomeLayoutDefault) {
+                _chevron = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right"]];
+                _chevron.translatesAutoresizingMaskIntoConstraints = NO;
+                _chevron.tintColor = UIColor.quaternaryLabelColor;
+                _chevron.image = [_chevron.image imageFlippedForRightToLeftLayoutDirection];
+                _chevron.userInteractionEnabled = NO;
+                [self addSubview:_chevron];
+            }
         }
 
-        CGFloat top = compact ? 10.0 : 13.0;
-        CGFloat side = compact ? 11.0 : 13.0;
-        [NSLayoutConstraint activateConstraints:@[
-            [_icon.topAnchor constraintEqualToAnchor:self.topAnchor constant:top],
-            [_icon.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:side],
-            [_titleLabel.topAnchor constraintEqualToAnchor:_icon.bottomAnchor constant:(compact ? 8 : 11)],
-            [_titleLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:side],
-            [_titleLabel.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-side],
-            [_metaLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:2],
-            [_metaLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:side],
-            [_metaLabel.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-side],
-            [self.heightAnchor constraintGreaterThanOrEqualToConstant:(compact ? 104 : 140)],
-            [self.bottomAnchor constraintGreaterThanOrEqualToAnchor:_metaLabel.bottomAnchor constant:(compact ? 10 : 13)],
-        ]];
-        if (_moreButton) {
+        if (_layout == WQHomeLayoutDefault) {
+            CGFloat top = compact ? 10.0 : 13.0;
+            CGFloat side = compact ? 11.0 : 13.0;
             [NSLayoutConstraint activateConstraints:@[
-                [_moreButton.topAnchor constraintEqualToAnchor:self.topAnchor constant:5],
-                [_moreButton.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-5],
-                [_moreButton.widthAnchor constraintEqualToConstant:30],
-                [_moreButton.heightAnchor constraintEqualToConstant:30],
-                [_chevron.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-13],
-                [_chevron.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-12],
-                [_chevron.widthAnchor constraintEqualToConstant:11],
-                [_chevron.heightAnchor constraintEqualToConstant:11],
+                [_icon.topAnchor constraintEqualToAnchor:self.topAnchor constant:top],
+                [_icon.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:side],
+                [_titleLabel.topAnchor constraintEqualToAnchor:_icon.bottomAnchor constant:(compact ? 8 : 11)],
+                [_titleLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:side],
+                [_titleLabel.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-side],
+                [_metaLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:2],
+                [_metaLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:side],
+                [_metaLabel.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-side],
+                [self.heightAnchor constraintGreaterThanOrEqualToConstant:(compact ? 104 : 140)],
+                [self.bottomAnchor constraintGreaterThanOrEqualToAnchor:_metaLabel.bottomAnchor constant:(compact ? 10 : 13)],
             ]];
+            if (_moreButton) {
+                [NSLayoutConstraint activateConstraints:@[
+                    [_moreButton.topAnchor constraintEqualToAnchor:self.topAnchor constant:5],
+                    [_moreButton.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-5],
+                    [_moreButton.widthAnchor constraintEqualToConstant:30],
+                    [_moreButton.heightAnchor constraintEqualToConstant:30],
+                    [_chevron.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-13],
+                    [_chevron.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-12],
+                    [_chevron.widthAnchor constraintEqualToConstant:11],
+                    [_chevron.heightAnchor constraintEqualToConstant:11],
+                ]];
+            }
+        } else {
+            [self configureHorizontalCard:symbol compact:compact];
         }
-
+        [self updateTint];
         self.isAccessibilityElement = YES;
         self.accessibilityTraits = UIAccessibilityTraitButton;
         self.accessibilityLabel = meta.length ? [NSString stringWithFormat:@"%@, %@", title, meta] : title;
@@ -5879,6 +7980,30 @@ static NSAttributedString *WQPrismButtonTitle(NSString *title)
 {
     return [[NSAttributedString alloc] initWithString:title
         attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold]}];
+}
+
+// Who found the two ways in. Names and handles, so the line reads the same in
+// every language.
+static NSString *wq_credit_line(void)
+{
+    return WQLocalized(@"Sandbox escapes: worse_query by @forcequitOS and hotd0g by @lost_fnm");
+}
+
+// The credit under the start screens: two people now, so tapping it offers both.
+static UIButton *wq_credit_button(UIButtonConfiguration *configuration)
+{
+    UIButton *button = [UIButton buttonWithConfiguration:configuration primaryAction:nil];
+    UIAction *(^link)(NSString *, NSString *) = ^UIAction *(NSString *title, NSString *handle) {
+        return [UIAction actionWithTitle:title image:[UIImage systemImageNamed:@"at"] identifier:nil handler:^(UIAction *__unused a) {
+            NSURL *url = [NSURL URLWithString:[@"https://x.com/" stringByAppendingString:handle]];
+            [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+        }];
+    };
+    button.menu = [UIMenu menuWithChildren:@[link(@"worse_query: @forcequitOS", @"forcequitOS"),
+                                             link(@"hotd0g: @lost_fnm", @"lost_fnm")]];
+    button.showsMenuAsPrimaryAction = YES;
+    button.titleLabel.numberOfLines = 0;
+    return button;
 }
 
 static UIView *WQPrismSectionHeaderView(NSString *title, NSString *detail)
@@ -5934,16 +8059,17 @@ static BOOL wq_start_screen_show_warnings(UIViewController *screen, NSArray<WQHe
     NSString *key = [NSString stringWithFormat:@"%@|%@", NSBundle.mainBundle.infoDictionary[@"CFBundleVersion"], text];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     if ([[defaults stringForKey:@"WQHealthWarned"] isEqualToString:key]) return NO;
-    [defaults setObject:key forKey:@"WQHealthWarned"];
     UIAlertController *alert = wq_alert_controller(@"Not everything works here", text, UIAlertControllerStyleAlert);
     [alert addAction:wq_alert_action(@"OK", UIAlertActionStyleCancel, ^(UIAlertAction *__unused a) { if (then) then(); })];
     UIViewController *host = screen.tabBarController ?: screen.navigationController ?: screen;
     while (host.presentedViewController) host = host.presentedViewController;
-    [host presentViewController:alert animated:YES completion:nil];
+    // "Shown once per build" is noted when it is on screen: a presentation
+    // iOS refuses (a screen on its way out) must not use up the one showing.
+    [host presentViewController:alert animated:YES completion:^{ [defaults setObject:key forKey:@"WQHealthWarned"]; }];
     return YES;
 }
 
-// Reopens the folder that was in front when WQ Files was last used, but only
+// Reopens the folder that was in front when NVD Files was last used, but only
 // while the start screen is still idle (if the user already went somewhere,
 // they're not interrupted).
 static void wq_start_screen_reopen(UIViewController *screen, NSDictionary *last)
@@ -5971,6 +8097,7 @@ static BOOL wq_startup_checked;
 // switched) didn't run the check itself and must not show "passed".
 static BOOL gHealthFailed;
 static void wq_apply_design(void);
+static BOOL wq_design_switch_allowed(UIViewController *host, UISwitch *toggle);
 
 @interface WQPrismHomeViewController : UIViewController
 @end
@@ -5981,15 +8108,632 @@ static void wq_apply_design(void);
 @interface WQPrismVaultViewController : UITableViewController
 @end
 
+// Home's container folders. Each entry is title, path, symbol.
+// The key of a built-in place shown as `title` at `path`, or nil: a real
+// folder that happens to have such a name keeps its own.
+static NSString *wq_builtin_title_key(NSString *path, NSString *title)
+{
+    NSString *canonical = WQCanonicalVarPath(path);
+    NSDictionary<NSString *, NSString *> *places = @{
+        @"App Data": @"/private/var/mobile/Containers/Data/Application",
+        @"App Groups": @"/private/var/mobile/Containers/Shared/AppGroup",
+        @"Extension Data": @"/private/var/mobile/Containers/Data/PluginKitPlugin",
+        @"Internal Daemons": @"/private/var/mobile/Containers/Data/InternalDaemon",
+        @"App Bundles": @"/private/var/containers/Bundle/Application",
+        @"System Data": @"/private/var/containers/Data/System",
+        @"App Backups": WQCanonicalVarPath(wq_app_backup_root()) ?: @"",
+        @"File Backups": WQCanonicalVarPath(wq_backup_root()) ?: @"",
+        @"Backups": WQCanonicalVarPath(wq_backup_root()) ?: @"",
+    };
+    for (NSString *key in WQWindowTitleKeys())
+        if ([places[key] isEqualToString:canonical] && [WQLocalized(key) isEqualToString:title]) return key;
+    return nil;
+}
+
+static NSArray<NSArray<NSString *> *> *wq_container_locations(void)
+{
+    NSMutableArray<NSArray<NSString *> *> *locations = [@[
+        @[@"App Data", @"/private/var/mobile/Containers/Data/Application", @"square.grid.2x2"],
+        @[@"App Groups", @"/private/var/mobile/Containers/Shared/AppGroup", @"square.stack.3d.up"],
+        @[@"Extension Data", @"/private/var/mobile/Containers/Data/PluginKitPlugin", @"puzzlepiece.extension"],
+        @[@"Internal Daemons", @"/private/var/mobile/Containers/Data/InternalDaemon", @"gearshape.2"],
+    ] mutableCopy];
+    // Bundle containers open on some iOS versions only (found by the
+    // startup check); System Data on iOS 27.
+    if (wq_app_bundles_reachable())
+        [locations addObject:@[@"App Bundles", @"/private/var/containers/Bundle/Application", @"app.badge"]];
+    if (wq_system_areas_offered())
+        [locations addObject:@[@"System Data", @"/private/var/containers/Data/System", @"cpu"]];
+    return locations;
+}
+
+// Go to Path's locations: the roots the escapes are documented to reach,
+// not Home's shortcuts again. An empty title shows the folder's own name.
+static NSArray<NSArray<NSString *> *> *wq_go_to_path_locations(void)
+{
+    NSMutableArray<NSArray<NSString *> *> *locations = [NSMutableArray new];
+    [locations addObject:@[@"", @"/private/var/mobile/Containers", @"shippingbox"]];
+    [locations addObject:@[@"", @"/private/var/mobile/Media", @"photo.on.rectangle"]];
+    // Library is refused up to iOS 18 (see the note on Home); after 18
+    // comes iOS 26.
+    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion > 18)
+        [locations addObject:@[@"", @"/private/var/mobile/Library", @"building.columns"]];
+    return locations;
+}
+
+// Go to Path's history: the paths opened there, newest first. Each one can be
+// removed on its own (× or swipe). Older versions kept only the last path.
+static NSString *const kWQGoToPathHistoryPref = @"WQGoToPathHistory";
+static const NSUInteger kWQGoToPathHistoryMax = 20;
+
+static NSArray<NSString *> *wq_go_to_path_history(void)
+{
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    id stored = [defaults objectForKey:kWQGoToPathHistoryPref];
+    NSMutableArray<NSString *> *paths = [NSMutableArray new];
+    if ([stored isKindOfClass:NSArray.class]) {
+        for (id path in stored)
+            if ([path isKindOfClass:NSString.class] && [path hasPrefix:@"/"] && ![paths containsObject:path]) [paths addObject:path];
+    } else {
+        NSString *last = [defaults stringForKey:kWQLastGoToPathPref];
+        if ([last hasPrefix:@"/"]) [paths addObject:last];
+    }
+    return paths;
+}
+
+static void wq_go_to_path_store(NSArray<NSString *> *paths)
+{
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setObject:paths forKey:kWQGoToPathHistoryPref];
+    if (paths.firstObject) [defaults setObject:paths.firstObject forKey:kWQLastGoToPathPref];
+    else [defaults removeObjectForKey:kWQLastGoToPathPref];
+}
+
+static void wq_go_to_path_remember(NSString *path)
+{
+    // The fixed locations are always listed: they need no history entry.
+    for (NSArray<NSString *> *location in wq_go_to_path_locations())
+        if ([WQCanonicalVarPath(location[1]) isEqualToString:WQCanonicalVarPath(path)]) return;
+    NSMutableArray<NSString *> *paths = [wq_go_to_path_history() mutableCopy];
+    [paths removeObject:path];
+    [paths insertObject:path atIndex:0];
+    if (paths.count > kWQGoToPathHistoryMax) [paths removeObjectsInRange:NSMakeRange(kWQGoToPathHistoryMax, paths.count - kWQGoToPathHistoryMax)];
+    wq_go_to_path_store(paths);
+}
+
+static void wq_go_to_path_forget(NSString *path)
+{
+    NSMutableArray<NSString *> *paths = [wq_go_to_path_history() mutableCopy];
+    [paths removeObject:path];
+    wq_go_to_path_store(paths);
+}
+
+// Opens what Go to Path was given: a folder through `openFolder`, a file in
+// its viewer. A path that exists goes into the history.
+static void wq_go_to_path_open(UIViewController *host, NSString *path, void (^openFolder)(NSString *path))
+{
+    path = path.stringByStandardizingPath;
+    if (![path hasPrefix:@"/"]) return;
+    __weak UIViewController *weakHost = host;
+    dispatch_async(wq_io(), ^{
+        struct stat st;
+        BOOL exists = wq_stat(path, &st);
+        BOOL isDir = exists && S_ISDIR(st.st_mode);
+        if (exists && S_ISLNK(st.st_mode)) {
+            struct stat target;
+            isDir = stat(path.fileSystemRepresentation, &target) == 0 && S_ISDIR(target.st_mode);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIViewController *strongHost = weakHost;
+            if (!strongHost) return;
+            if (!exists) { wq_alert(strongHost, @"Not found", WQVerbatim(path)); return; }
+            wq_go_to_path_remember(path);
+            if (!isDir) { wq_open_file(strongHost.navigationController, path, NO, WQOpenAuto); return; }
+            openFolder(path);
+        });
+    });
+}
+
+// What Go to Path suggests while typing (#108), like Tab in a shell: the
+// entries of the folder typed so far whose names start with the last part.
+// Dot entries only when that part starts with a dot. `more` counts matches
+// left out past the limit.
+static const NSUInteger kWQPathSuggestionsMax = 100;
+
+// The folders on the way to the paths NVD Files knows. Many folders on the
+// way can't be listed (iOS refuses /private and /private/var; only some
+// folders below are granted), so these are suggested there anyway.
+static NSArray<NSString *> *wq_path_known_children(NSString *dir, NSArray<NSString *> *extra)
+{
+    static NSArray<NSString *> *known;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        known = @[@"/private/var/mobile/Containers/Data/Application",
+                  @"/private/var/mobile/Containers/Data/PluginKitPlugin",
+                  @"/private/var/mobile/Containers/Data/InternalDaemon",
+                  @"/private/var/mobile/Containers/Shared/AppGroup",
+                  @"/private/var/containers/Bundle/Application",
+                  @"/private/var/containers/Data/System",
+                  @"/private/var/containers/Shared/SystemGroup",
+                  @"/private/var/mobile/Media",
+                  @"/private/var/mobile/Library/Logs/CrashReporter"];
+    });
+    NSString *base = [dir hasSuffix:@"/"] ? dir : [dir stringByAppendingString:@"/"];
+    NSMutableOrderedSet<NSString *> *children = [NSMutableOrderedSet orderedSet];
+    for (NSString *path in [known arrayByAddingObjectsFromArray:extra]) {
+        // /var is a link to /private/var: typed either way.
+        NSArray<NSString *> *forms = [path hasPrefix:@"/private/var/"] ? @[path, [path substringFromIndex:8]] : @[path];
+        for (NSString *form in forms) {
+            if (![form hasPrefix:base] || form.length <= base.length) continue;
+            NSString *rest = [form substringFromIndex:base.length];
+            NSString *child = [rest componentsSeparatedByString:@"/"].firstObject;
+            // The last component of a Recent path may be a file: only the
+            // folders on the way are sure.
+            if (child.length && [rest containsString:@"/"]) [children addObject:child];
+            else if (child.length && [known containsObject:path]) [children addObject:child];
+        }
+    }
+    return children.array;
+}
+
+static NSArray<NSDictionary *> *wq_path_suggestions(NSString *dir, NSArray<NSString *> *names, NSString *prefix, NSUInteger *more)
+{
+    BOOL dots = [prefix hasPrefix:@"."];
+    NSMutableArray<NSString *> *matches = [NSMutableArray array];
+    for (NSString *name in names) {
+        if (!dots && [name hasPrefix:@"."]) continue;
+        if (prefix.length && [name rangeOfString:prefix options:NSAnchoredSearch | NSCaseInsensitiveSearch].location == NSNotFound) continue;
+        [matches addObject:name];
+    }
+    [matches sortUsingSelector:@selector(localizedStandardCompare:)];
+    if (more) *more = matches.count > kWQPathSuggestionsMax ? matches.count - kWQPathSuggestionsMax : 0;
+    if (matches.count > kWQPathSuggestionsMax) [matches removeObjectsInRange:NSMakeRange(kWQPathSuggestionsMax, matches.count - kWQPathSuggestionsMax)];
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray arrayWithCapacity:matches.count];
+    for (NSString *name in matches) {
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        struct stat st = {0};
+        BOOL exists = wq_stat(path, &st);
+        BOOL isDir = exists && S_ISDIR(st.st_mode);
+        if (exists && S_ISLNK(st.st_mode)) {
+            struct stat target;
+            isDir = stat(path.fileSystemRepresentation, &target) == 0 && S_ISDIR(target.st_mode);
+        }
+        // What can't even be looked at is one of the known folders on the
+        // way (a listed entry can be looked at).
+        if (!exists) isDir = YES;
+        [out addObject:@{ @"name": name, @"dir": @(isDir) }];
+    }
+    return out;
+}
+
+// Go to Path as a sheet: the path field, and under it the earlier paths.
+@interface WQGoToPathViewController : UITableViewController <UITextFieldDelegate>
+- (instancetype)initWithOpen:(void (^)(NSString *path))open;
+@end
+
+@implementation WQGoToPathViewController {
+    void (^_open)(NSString *);
+    UITextField *_field;
+    NSArray<NSString *> *_history;
+    NSArray<NSArray<NSString *> *> *_locations;
+    UIBarButtonItem *_openItem;
+    // Suggestions for the typed path (#108): the folder they come from, its
+    // listing (kept while typing inside one folder), and a counter so a
+    // listing that comes back late is dropped.
+    NSArray<NSDictionary *> *_suggestions;
+    NSString *_suggestionsDir;
+    NSUInteger _suggestionsMore;
+    NSString *_listedDir;
+    NSArray<NSString *> *_listedNames;
+    NSUInteger _suggestionsGeneration;
+}
+
+- (instancetype)initWithOpen:(void (^)(NSString *path))open
+{
+    if (!(self = [super initWithStyle:UITableViewStyleInsetGrouped])) return nil;
+    _open = [open copy];
+    _history = wq_go_to_path_history();
+    _locations = wq_go_to_path_locations();
+    return self;
+}
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.title = WQLocalized(@"Go to Path");
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+                                                                                          target:self action:@selector(cancel)];
+    _openItem = [[UIBarButtonItem alloc] initWithTitle:WQLocalized(@"Open") style:UIBarButtonItemStyleDone
+                                                target:self action:@selector(openTyped)];
+    self.navigationItem.rightBarButtonItem = _openItem;
+    // The keyboard covers the lists: dragging them puts it away.
+    self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    _field = [UITextField new];
+    _field.translatesAutoresizingMaskIntoConstraints = NO;
+    wq_go_to_path_prefill(_field);
+    _field.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody]
+        scaledFontForFont:[UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightRegular]];
+    _field.adjustsFontForContentSizeCategory = YES;
+    _field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    _field.autocorrectionType = UITextAutocorrectionTypeNo;
+    _field.spellCheckingType = UITextSpellCheckingTypeNo;
+    _field.clearButtonMode = UITextFieldViewModeAlways;
+    _field.returnKeyType = UIReturnKeyGo;
+    _field.delegate = self;
+    [_field addTarget:self action:@selector(updateOpenItem) forControlEvents:UIControlEventEditingChanged];
+    // Suggestions start with the first edit, so the prefilled path doesn't
+    // push Recent down.
+    [_field addTarget:self action:@selector(updateSuggestions) forControlEvents:UIControlEventEditingChanged];
+    [self updateOpenItem];
+}
+
+- (void)viewDidAppear:(BOOL)animated
+{
+    [super viewDidAppear:animated];
+    [_field becomeFirstResponder];
+}
+
+- (void)updateOpenItem
+{
+    NSString *text = [_field.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    _openItem.enabled = [text hasPrefix:@"/"];
+}
+
+- (void)cancel
+{
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)openPath:(NSString *)path
+{
+    void (^open)(NSString *) = _open;
+    [self dismissViewControllerAnimated:YES completion:^{ open(path); }];
+}
+
+- (void)openTyped
+{
+    NSString *text = [_field.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if ([text hasPrefix:@"/"]) [self openPath:text];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *__unused)textField
+{
+    [self openTyped];
+    return NO;
+}
+
+- (NSInteger)suggestionsSection { return _suggestions.count ? 1 : NSNotFound; }
+- (NSInteger)recentSection { return _history.count ? (_suggestions.count ? 2 : 1) : NSNotFound; }
+- (NSInteger)locationsSection { return 1 + (_suggestions.count ? 1 : 0) + (_history.count ? 1 : 0); }
+
+- (void)updateSuggestions
+{
+    NSString *text = _field.text ?: @"";
+    NSUInteger generation = ++_suggestionsGeneration;
+    if (![text hasPrefix:@"/"] || [text containsString:@"\n"]) { [self showSuggestions:@[] dir:nil more:0]; return; }
+    NSRange slash = [text rangeOfString:@"/" options:NSBackwardsSearch];
+    NSString *dir = [text substringToIndex:slash.location + 1];
+    NSString *prefix = [text substringFromIndex:slash.location + 1];
+    // As typed, without the trailing "/": standardizing would turn
+    // /private/var into /var, a link the sandbox treats differently.
+    NSString *listDir = dir.length > 1 ? [dir substringToIndex:dir.length - 1] : @"/";
+    // Typing inside one folder filters the listing already read.
+    NSArray<NSString *> *cached = [listDir isEqualToString:_listedDir] ? _listedNames : nil;
+    NSMutableArray<NSString *> *known = [NSMutableArray arrayWithArray:_history];
+    for (NSArray<NSString *> *location in _locations) [known addObject:location[1]];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(wq_io(), ^{
+        NSArray<NSString *> *names = cached;
+        if (!names) {
+            NSString *error = nil;
+            names = wq_list(listDir, &error);
+            if (!names) wq_log(@"go to path: %@ can't be listed (%@), suggesting the known folders on the way", listDir, error ?: @"?");
+            NSMutableOrderedSet<NSString *> *all = [NSMutableOrderedSet orderedSetWithArray:names ?: @[]];
+            [all addObjectsFromArray:wq_path_known_children(listDir, known)];
+            names = all.array;
+        }
+        NSUInteger more = 0;
+        NSArray<NSDictionary *> *found = wq_path_suggestions(listDir, names, prefix, &more);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf->_listedDir = listDir;
+            strongSelf->_listedNames = names;
+            if (strongSelf->_suggestionsGeneration == generation) [strongSelf showSuggestions:found dir:dir more:more];
+        });
+    });
+}
+
+// Only the suggestions section changes: the field's cell stays, so the
+// keyboard stays up.
+- (void)showSuggestions:(NSArray<NSDictionary *> *)suggestions dir:(NSString *)dir more:(NSUInteger)more
+{
+    BOOL had = _suggestions.count > 0, has = suggestions.count > 0;
+    if (!had && !has) return;
+    _suggestions = suggestions;
+    _suggestionsDir = dir;
+    _suggestionsMore = more;
+    NSIndexSet *section = [NSIndexSet indexSetWithIndex:1];
+    [UIView performWithoutAnimation:^{
+        [self.tableView performBatchUpdates:^{
+            if (had && has) [self.tableView reloadSections:section withRowAnimation:UITableViewRowAnimationNone];
+            else if (has) [self.tableView insertSections:section withRowAnimation:UITableViewRowAnimationNone];
+            else [self.tableView deleteSections:section withRowAnimation:UITableViewRowAnimationNone];
+        } completion:nil];
+    }];
+}
+
+// A folder completes with "/" and lists its own entries; a file completes
+// the path, ready to open.
+- (void)takeSuggestion:(NSDictionary *)suggestion
+{
+    NSString *path = [_suggestionsDir stringByAppendingString:suggestion[@"name"]];
+    if ([suggestion[@"dir"] boolValue]) path = [path stringByAppendingString:@"/"];
+    _field.text = path;
+    [_field becomeFirstResponder];
+    [self updateOpenItem];
+    [self updateSuggestions];
+}
+
+- (void)forget:(NSString *)path
+{
+    NSUInteger row = [_history indexOfObject:path];
+    if (row == NSNotFound) return;
+    wq_go_to_path_forget(path);
+    _history = wq_go_to_path_history();
+    if (_history.count) [self.tableView deleteRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:(NSInteger)row inSection:self.recentSection]]
+                                              withRowAnimation:UITableViewRowAnimationAutomatic];
+    else [self.tableView reloadData];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *__unused)tableView
+{
+    return 2 + (_suggestions.count ? 1 : 0) + (_history.count ? 1 : 0);
+}
+
+- (NSInteger)tableView:(UITableView *__unused)tableView numberOfRowsInSection:(NSInteger)section
+{
+    if (section == 0) return 1;
+    if (section == self.suggestionsSection) return (NSInteger)_suggestions.count;
+    return section == self.recentSection ? (NSInteger)_history.count : (NSInteger)_locations.count;
+}
+
+- (NSString *)tableView:(UITableView *__unused)tableView titleForHeaderInSection:(NSInteger)section
+{
+    if (section == self.suggestionsSection) return WQLocalized(@"Suggestions");
+    if (section == self.recentSection) return WQLocalized(@"Recent");
+    if (section == self.locationsSection) return WQLocalized(@"Locations");
+    return nil;
+}
+
+- (NSString *)tableView:(UITableView *__unused)tableView titleForFooterInSection:(NSInteger)section
+{
+    if (section == self.suggestionsSection && _suggestionsMore)
+        return [NSString localizedStringWithFormat:WQLocalized(@"%lu more: keep typing to narrow them down"), (unsigned long)_suggestionsMore];
+    return section == 0 ? WQLocalized(@"A folder or file path") : nil;
+}
+
+- (UITableViewCell *)tableView:(UITableView *__unused)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    if (indexPath.section == 0) {
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        [cell.contentView addSubview:_field];
+        UILayoutGuide *g = cell.contentView.layoutMarginsGuide;
+        [NSLayoutConstraint activateConstraints:@[
+            [_field.leadingAnchor constraintEqualToAnchor:g.leadingAnchor],
+            [_field.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
+            [_field.topAnchor constraintEqualToAnchor:g.topAnchor],
+            [_field.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
+            [_field.heightAnchor constraintGreaterThanOrEqualToConstant:30],
+        ]];
+        return cell;
+    }
+    if (indexPath.section == self.suggestionsSection) {
+        NSDictionary *suggestion = _suggestions[(NSUInteger)indexPath.row];
+        BOOL isDir = [suggestion[@"dir"] boolValue];
+        UIListContentConfiguration *c = [UIListContentConfiguration cellConfiguration];
+        c.text = isDir ? [suggestion[@"name"] stringByAppendingString:@"/"] : suggestion[@"name"];
+        c.textProperties.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody]
+            scaledFontForFont:[UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightRegular]];
+        c.textProperties.numberOfLines = 1;
+        c.textProperties.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        c.image = [UIImage systemImageNamed:isDir ? @"folder" : @"doc"];
+        c.imageProperties.tintColor = isDir ? nil : UIColor.secondaryLabelColor;
+        cell.contentConfiguration = c;
+        return cell;
+    }
+    if (indexPath.section == self.locationsSection) {
+        NSArray<NSString *> *location = _locations[(NSUInteger)indexPath.row];
+        UIListContentConfiguration *c = [UIListContentConfiguration subtitleCellConfiguration];
+        c.text = location[0].length ? WQLocalizedNullable(location[0]) : WQVerbatim(location[1].lastPathComponent);
+        c.secondaryText = location[1];
+        c.secondaryTextProperties.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleCaption1]
+            scaledFontForFont:[UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular]];
+        c.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+        c.image = [UIImage systemImageNamed:location[2]];
+        cell.contentConfiguration = c;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
+    NSString *path = _history[(NSUInteger)indexPath.row];
+    UIListContentConfiguration *c = [UIListContentConfiguration subtitleCellConfiguration];
+    c.text = path.lastPathComponent.length ? path.lastPathComponent : path;
+    c.secondaryText = path;
+    c.secondaryTextProperties.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleCaption1]
+        scaledFontForFont:[UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular]];
+    c.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+    c.secondaryTextProperties.numberOfLines = 2;
+    c.secondaryTextProperties.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    c.image = [UIImage systemImageNamed:@"clock.arrow.circlepath"];
+    c.imageProperties.tintColor = UIColor.secondaryLabelColor;
+    cell.contentConfiguration = c;
+    UIButtonConfiguration *xcfg = [UIButtonConfiguration plainButtonConfiguration];
+    xcfg.image = [UIImage systemImageNamed:@"xmark.circle.fill"];
+    xcfg.baseForegroundColor = UIColor.tertiaryLabelColor;
+    xcfg.contentInsets = NSDirectionalEdgeInsetsMake(8, 8, 8, 0);
+    __weak typeof(self) weakSelf = self;
+    UIButton *remove = [UIButton buttonWithConfiguration:xcfg primaryAction:[UIAction actionWithHandler:^(UIAction *__unused a) {
+        [weakSelf forget:path];
+    }]];
+    remove.accessibilityLabel = WQLocalized(@"Remove from Recent");
+    [remove sizeToFit];
+    cell.accessoryView = remove;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == self.suggestionsSection) [self takeSuggestion:_suggestions[(NSUInteger)indexPath.row]];
+    else if (indexPath.section == self.recentSection) [self openPath:_history[(NSUInteger)indexPath.row]];
+    else if (indexPath.section == self.locationsSection) [self openPath:_locations[(NSUInteger)indexPath.row][1]];
+}
+
+- (UISwipeActionsConfiguration *)tableView:(UITableView *__unused)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    if (indexPath.section != self.recentSection) return nil;
+    NSString *path = _history[(NSUInteger)indexPath.row];
+    __weak typeof(self) weakSelf = self;
+    UIContextualAction *remove = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
+                                                                         title:WQLocalized(@"Remove from Recent")
+                                                                       handler:^(UIContextualAction *__unused a, UIView *__unused v, void (^done)(BOOL)) {
+        [weakSelf forget:path];
+        done(YES);
+    }];
+    remove.image = [UIImage systemImageNamed:@"xmark"];
+    return [UISwipeActionsConfiguration configurationWithActions:@[remove]];
+}
+
+- (UIContextMenuConfiguration *)tableView:(UITableView *__unused)tableView
+    contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath point:(CGPoint __unused)point
+{
+    if (indexPath.section != self.recentSection) return nil;
+    NSString *path = _history[(NSUInteger)indexPath.row];
+    __weak typeof(self) weakSelf = self;
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
+                                                    actionProvider:^UIMenu *(NSArray<UIMenuElement *> *__unused suggested) {
+        UIAction *copy = [UIAction actionWithTitle:WQLocalized(@"Copy Path") image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil
+                                           handler:^(UIAction *__unused a) { UIPasteboard.generalPasteboard.string = path; }];
+        UIAction *remove = [UIAction actionWithTitle:WQLocalized(@"Remove from Recent") image:[UIImage systemImageNamed:@"xmark"] identifier:nil
+                                             handler:^(UIAction *__unused a) { [weakSelf forget:path]; }];
+        remove.attributes = UIMenuElementAttributesDestructive;
+        return [UIMenu menuWithChildren:@[copy, remove]];
+    }];
+}
+
+@end
+
+static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSString *path))
+{
+    __weak UIViewController *weakHost = host;
+    WQGoToPathViewController *picker = [[WQGoToPathViewController alloc] initWithOpen:^(NSString *path) {
+        UIViewController *strongHost = weakHost;
+        if (strongHost) wq_go_to_path_open(strongHost, path, openFolder);
+    }];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    UISheetPresentationController *sheet = nav.sheetPresentationController;
+    // Full height from the start: the keyboard comes up right away and would
+    // push a medium sheet up to full height a moment later.
+    sheet.detents = @[UISheetPresentationControllerDetent.largeDetent];
+    sheet.prefersGrabberVisible = YES;
+    [host presentViewController:nav animated:YES completion:nil];
+}
+
+// A favorite on Flow's Home: a small card like the Tools buttons (Flow's card
+// background, hairline edge, 14 pt corners), with an amber star.
+@interface WQFlowFavoriteButton : UIButton
+- (instancetype)initWithTitle:(NSString *)title;
+@end
+
+@implementation WQFlowFavoriteButton {
+    UILabel *_label;
+}
+
+- (instancetype)initWithTitle:(NSString *)title
+{
+    if (!(self = [super initWithFrame:CGRectZero])) return nil;
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+    self.layer.cornerRadius = 14;
+    self.layer.cornerCurve = kCACornerCurveContinuous;
+    self.layer.borderWidth = 0.5;
+    self.backgroundColor = WQFlowCardBackground();
+    UIImageView *star = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"star.fill"]];
+    star.translatesAutoresizingMaskIntoConstraints = NO;
+    star.contentMode = UIViewContentModeScaleAspectFit;
+    star.tintColor = WQPrismTone(@"amber")[1];
+    _label = [UILabel new];
+    _label.translatesAutoresizingMaskIntoConstraints = NO;
+    _label.text = title;
+    self.accessibilityLabel = title;
+    _label.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleSubheadline]
+        scaledFontForFont:[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold]];
+    _label.adjustsFontForContentSizeCategory = YES;
+    _label.textColor = UIColor.labelColor;
+    _label.lineBreakMode = NSLineBreakByTruncatingTail;
+    // As wide as the name, up to the maximum below.
+    [_label setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_label setContentCompressionResistancePriority:UILayoutPriorityRequired - 1 forAxis:UILayoutConstraintAxisHorizontal];
+    for (UIView *v in @[star, _label]) { v.userInteractionEnabled = NO; [self addSubview:v]; }
+    NSLayoutConstraint *maxWidth = [self.widthAnchor constraintLessThanOrEqualToConstant:220];
+    [NSLayoutConstraint activateConstraints:@[
+        [star.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:12],
+        [star.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [star.widthAnchor constraintEqualToConstant:18],
+        [star.heightAnchor constraintEqualToConstant:18],
+        [_label.leadingAnchor constraintEqualToAnchor:star.trailingAnchor constant:10],
+        [_label.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-14],
+        [_label.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [self.widthAnchor constraintGreaterThanOrEqualToConstant:96],
+        maxWidth,
+    ]];
+    [self updateEdge];
+    if (@available(iOS 17.0, *))
+        [self registerForTraitChanges:@[UITraitUserInterfaceStyle.class] withAction:@selector(updateEdge)];
+    return self;
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previous
+{
+    [super traitCollectionDidChange:previous];
+    if (previous && previous.userInterfaceStyle != self.traitCollection.userInterfaceStyle) [self updateEdge];
+}
+
+- (void)updateEdge
+{
+    BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+    self.layer.borderColor = [UIColor colorWithWhite:dark ? 1 : 0 alpha:0.14].CGColor;
+}
+
+- (void)setHighlighted:(BOOL)highlighted
+{
+    [super setHighlighted:highlighted];
+    [UIView animateWithDuration:0.15 animations:^{ self.alpha = highlighted ? 0.6 : 1; }];
+}
+
+@end
+
 @implementation WQPrismHomeViewController {
     NSArray<NSArray<NSString *> *> *_locations;
     UIScrollView *_scroll;
     UIStackView *_contentStack;
     UIStackView *_containersStack;
     UIStackView *_favoritesStack;
+    UIStackView *_homeSections;
+    WQHomeLayout _homeLayout;
+    BOOL _wideHome, _tallHome;
+    UIView *_favoritesHeader, *_favoritesRail;
+    UIStackView *_favoritesList;   // Minimal: rows like Containers instead of the pills
+    NSLayoutConstraint *_favoritesRailHeight;   // 38: pills; 52: Flow cards
     UIStackView *_systemRows;
     UIView *_systemSection;
+    UIView *_systemGlass;             // Default layout: rows in one glass panel
+    UIStackView *_systemCards;        // Flow and Minimal: cards like Containers
     UIView *_heroView;
+    CAGradientLayer *_heroTint;
+    CAShapeLayer *_heroWaves;
     UIView *_statusPill;
     UILabel *_statusLabel;
     UILabel *_heroSubtitle;
@@ -6022,6 +8766,7 @@ static void wq_apply_design(void);
                                                            target:self
                                                            action:@selector(openSettings)];
     gear.accessibilityLabel = WQLocalizedNullable(@"Settings");
+    // Windows is on the left, as on every other screen (willShowViewController).
     self.navigationItem.rightBarButtonItems = @[gear, wq_recent_bar_button(self)];
 
     [self buildInterface];
@@ -6038,7 +8783,7 @@ static void wq_apply_design(void);
         NSString *recovery = wq_recover_interrupted_restore();
         if (recovery) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                wq_alert(weakSelf, @"Restore recovery", recovery);
+                wq_alert_kept(weakSelf, @"Restore recovery", recovery);
             });
         }
         NSString *group = wq_app_group();   // resolves (and logs) the group off the main thread
@@ -6064,9 +8809,10 @@ static void wq_apply_design(void);
     if (wq_startup_checked) {
         if (!_sawStartup) {   // built by a design switch: the banner is per screen
             _sawStartup = YES;
-            // NVD 2.1: no update check (removed).
             [self updateHealthUI];
         }
+        // Back on Home: check again (wq_check_for_update keeps it to every
+        // 12 hours), not only at launch, for an app left open for days.
         _reopenFolder = nil;
         [NSUserDefaults.standardUserDefaults removeObjectForKey:kWQLastFolderPref];
         return;
@@ -6086,8 +8832,7 @@ static void wq_apply_design(void);
     _scroll.translatesAutoresizingMaskIntoConstraints = NO;
     _scroll.alwaysBounceVertical = YES;
     _scroll.showsVerticalScrollIndicator = NO;
-    _scroll.contentInset = UIEdgeInsetsMake(0, 0, 104, 0);
-    _scroll.verticalScrollIndicatorInsets = UIEdgeInsetsMake(0, 0, 104, 0);
+    // The bottom inset follows the tab bar; see viewDidLayoutSubviews.
     [self.view addSubview:_scroll];
     [self setContentScrollView:_scroll forEdge:NSDirectionalRectEdgeTop];
 
@@ -6113,24 +8858,17 @@ static void wq_apply_design(void);
     [self buildHero];
     [_contentStack setCustomSpacing:20 afterView:_heroView];
 
-    UIView *containersHeader = WQPrismSectionHeaderView(WQLocalizedNullable(@"Containers"), nil);
-    [_contentStack addArrangedSubview:containersHeader];
-    [_contentStack setCustomSpacing:10 afterView:containersHeader];
+    _homeSections = [UIStackView new];
+    [_contentStack addArrangedSubview:_homeSections];
+    [self buildHomeSections];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshHomeLayout)
+                                               name:WQThemeChangedNotification object:nil];
 
-    _containersStack = [[UIStackView alloc] initWithFrame:CGRectZero];
-    _containersStack.axis = UILayoutConstraintAxisVertical;
-    _containersStack.spacing = 10;
-    [_contentStack addArrangedSubview:_containersStack];
-
-    UIView *toolsHeader = WQPrismSectionHeaderView(WQLocalizedNullable(@"Tools"), nil);
-    [_contentStack addArrangedSubview:toolsHeader];
-    [_contentStack setCustomSpacing:16 afterView:toolsHeader];
-    [_contentStack addArrangedSubview:[self buildToolsRail]];
-
-    UIView *favoritesHeader = WQPrismSectionHeaderView(WQLocalizedNullable(@"Favorites"), nil);
-    [_contentStack addArrangedSubview:favoritesHeader];
-    [_contentStack setCustomSpacing:16 afterView:favoritesHeader];
-    [_contentStack addArrangedSubview:[self buildFavoritesRail]];
+    _favoritesHeader = [self buildFavoritesHeader];
+    _favoritesRail = [self buildFavoritesRail];
+    _favoritesList = [UIStackView new];
+    _favoritesList.axis = UILayoutConstraintAxisVertical;
+    [self placeFavorites];
 
     [self buildSystemSection];
     [_contentStack addArrangedSubview:[self buildFooter]];
@@ -6183,6 +8921,7 @@ static void wq_apply_design(void);
     quickCfg.imagePadding = 5;
     quickCfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     quickCfg.buttonSize = UIButtonConfigurationSizeSmall;
+    quickCfg.titleLineBreakMode = NSLineBreakByTruncatingTail;   // one line, whatever the language
     __weak typeof(self) weakSelf = self;
     _quickButton = [UIButton buttonWithConfiguration:quickCfg primaryAction:[UIAction actionWithHandler:^(UIAction *__unused a) {
         [weakSelf runHealthCheck];
@@ -6242,11 +8981,137 @@ static void wq_apply_design(void);
     [self updateHealthUI];
 }
 
+// The hero in the Home layout's own look: Default keeps the glass; Flow is a
+// Flow card (solid, accent gradient, wave lines); Minimal is a light accent
+// wash without blur. Colors follow the theme accent and light/dark.
+- (void)styleHero
+{
+    WQPrismGlassView *glass = (WQPrismGlassView *)_heroView;
+    if (![glass isKindOfClass:WQPrismGlassView.class]) return;
+    WQHomeLayout layout = wq_home_layout();
+    if (!_heroTint) {
+        _heroTint = [CAGradientLayer layer];
+        [glass.layer insertSublayer:_heroTint atIndex:1];   // over the blur, under the content
+        _heroWaves = [CAShapeLayer layer];
+        _heroWaves.fillColor = nil;
+        _heroWaves.lineWidth = 0.85;
+        [_heroTint addSublayer:_heroWaves];
+    }
+    BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+    UIColor *accent = [wq_theme_accent() resolvedColorWithTraitCollection:self.traitCollection];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _heroTint.hidden = layout == WQHomeLayoutDefault;
+    _heroWaves.hidden = layout != WQHomeLayoutFlow;
+    if (layout == WQHomeLayoutDefault) {
+        glass.plainBackground = nil;
+        glass.layer.cornerRadius = 26;
+    } else if (layout == WQHomeLayoutFlow) {
+        glass.plainBackground = WQFlowCardBackground();
+        glass.layer.cornerRadius = 18;
+        _heroTint.locations = nil;
+        _heroTint.colors = @[(id)[accent colorWithAlphaComponent:0.02].CGColor,
+                             (id)[accent colorWithAlphaComponent:dark ? 0.28 : 0.16].CGColor];
+        _heroWaves.strokeColor = [accent colorWithAlphaComponent:dark ? 0.38 : 0.30].CGColor;
+    } else {
+        glass.plainBackground = UIColor.clearColor;
+        glass.layer.cornerRadius = 14;
+        _heroTint.locations = nil;
+        _heroTint.colors = @[(id)[accent colorWithAlphaComponent:dark ? 0.22 : 0.12].CGColor,
+                             (id)[accent colorWithAlphaComponent:0.03].CGColor];
+    }
+    [CATransaction commit];
+    [self layoutHero];
+}
+
+- (void)layoutHero
+{
+    if (!_heroTint || _heroTint.hidden) return;
+    CGRect bounds = _heroView.bounds;
+    BOOL rtl = _heroView.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+    BOOL flow = !_heroWaves.hidden;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _heroTint.frame = bounds;
+    _heroTint.startPoint = flow ? CGPointMake(rtl ? 1 : 0, 0.5) : CGPointMake(rtl ? 1 : 0, 0);
+    _heroTint.endPoint = flow ? CGPointMake(rtl ? 0 : 1, 0.5) : CGPointMake(rtl ? 0 : 1, 1);
+    if (flow && (!CGSizeEqualToSize(_heroWaves.bounds.size, bounds.size) || !_heroWaves.path ||
+                 (_heroWaves.transform.m11 < 0) != rtl)) {
+        _heroWaves.bounds = bounds;
+        _heroWaves.position = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
+        _heroWaves.transform = CATransform3DMakeScale(rtl ? -1 : 1, 1, 1);
+        CGPathRef path = WQCreateFlowWavesPath(CGRectGetWidth(bounds), CGRectGetHeight(bounds));
+        _heroWaves.path = path;
+        CGPathRelease(path);
+    }
+    [CATransaction commit];
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previous
+{
+    [super traitCollectionDidChange:previous];
+    if (previous.userInterfaceStyle != self.traitCollection.userInterfaceStyle) [self styleHero];
+}
+
+- (BOOL)hasWideHome
+{
+    CGFloat scale = [UIFontMetrics.defaultMetrics scaledValueForValue:1 compatibleWithTraitCollection:self.traitCollection];
+    return CGRectGetWidth(self.view.bounds) >= 760 * MAX(1, scale);
+}
+
+// A wide screen that is taller than wide and has regular height: iPad portrait.
+- (BOOL)hasTallHome
+{
+    CGSize size = self.view.bounds.size;
+    return self.hasWideHome && size.height > size.width
+        && self.traitCollection.verticalSizeClass == UIUserInterfaceSizeClassRegular;
+}
+
+- (void)refreshHomeLayout
+{
+    [self styleHero];   // the accent may have changed with the theme
+    if (_homeLayout == wq_home_layout() && (_homeLayout == WQHomeLayoutDefault
+            || (_wideHome == self.hasWideHome && _tallHome == self.hasTallHome))) return;
+    [self buildHomeSections];
+    [self rebuildContainers];
+    [self rebuildSystem];
+    [self rebuildFavorites];   // pills or Flow cards
+}
+
+- (void)buildHomeSections
+{
+    _homeLayout = wq_home_layout();
+    _wideHome = self.hasWideHome;
+    _tallHome = self.hasTallHome;
+    gWQTallHome = _homeLayout != WQHomeLayoutDefault && _tallHome;
+    for (UIView *section in _homeSections.arrangedSubviews) [section removeFromSuperview];
+    BOOL split = _homeLayout == WQHomeLayoutMinimal && _wideHome;
+    _homeSections.axis = split ? UILayoutConstraintAxisHorizontal : UILayoutConstraintAxisVertical;
+    _homeSections.alignment = split ? UIStackViewAlignmentTop : UIStackViewAlignmentFill;
+    _homeSections.distribution = split ? UIStackViewDistributionFillEqually : UIStackViewDistributionFill;
+    _homeSections.spacing = split ? 32 : 12;
+
+    _containersStack = [UIStackView new];
+    _containersStack.axis = UILayoutConstraintAxisVertical;
+    _containersStack.spacing = _homeLayout == WQHomeLayoutMinimal ? 0 : 10;
+    UIView *containers = WQPrismSectionHeaderView(WQLocalizedNullable(@"Containers"), nil);
+    UIView *tools = WQPrismSectionHeaderView(WQLocalizedNullable(@"Tools"), nil);
+    UIStackView *containerSection = [[UIStackView alloc] initWithArrangedSubviews:@[containers, _containersStack]];
+    UIStackView *toolSection = [[UIStackView alloc] initWithArrangedSubviews:@[tools, [self buildToolsRail]]];
+    containerSection.axis = toolSection.axis = UILayoutConstraintAxisVertical;
+    containerSection.spacing = 10;
+    toolSection.spacing = _homeLayout == WQHomeLayoutDefault ? 16 : 10;
+    [_homeSections addArrangedSubview:containerSection];
+    [_homeSections addArrangedSubview:toolSection];
+    [self styleHero];
+}
+
 - (UIView *)buildToolsRail
 {
     UIStackView *grid = [[UIStackView alloc] initWithFrame:CGRectZero];
     grid.axis = UILayoutConstraintAxisVertical;
-    grid.spacing = 10;
+    grid.spacing = _homeLayout == WQHomeLayoutMinimal ? 0 : 10;
+    NSUInteger columns = _homeLayout == WQHomeLayoutFlow && _wideHome && !_tallHome ? 4 : 2;
     UIStackView *row = nil;
     NSArray<NSArray<NSString *> *> *tools = @[
         // NVD 2.1: cache cleaning first, then apps (same order as classic).
@@ -6264,7 +9129,11 @@ static void wq_apply_design(void);
                                                                compact:YES];
         card.tag = (NSInteger)i;
         [card addTarget:self action:@selector(openToolCard:) forControlEvents:UIControlEventTouchUpInside];
-        if (i % 2 == 0) {
+        if (_homeLayout == WQHomeLayoutMinimal) {
+            [grid addArrangedSubview:card];
+            continue;
+        }
+        if (i % columns == 0) {
             row = [[UIStackView alloc] initWithFrame:CGRectZero];
             row.axis = UILayoutConstraintAxisHorizontal;
             row.spacing = 10;
@@ -6276,6 +9145,81 @@ static void wq_apply_design(void);
     return grid;
 }
 
+// Favorites sit under Tools, or right under the top card for those who
+// start from them: the header's menu moves the section.
+- (UIView *)buildFavoritesHeader
+{
+    UIStackView *header = (UIStackView *)WQPrismSectionHeaderView(WQLocalizedNullable(@"Favorites"), nil);
+    UIView *spacer = [UIView new];
+    [spacer setContentHuggingPriority:UILayoutPriorityDefaultLow - 1 forAxis:UILayoutConstraintAxisHorizontal];
+    [header addArrangedSubview:spacer];
+    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+    cfg.image = [UIImage systemImageNamed:@"ellipsis.circle"];
+    cfg.buttonSize = UIButtonConfigurationSizeSmall;
+    cfg.baseForegroundColor = UIColor.secondaryLabelColor;
+    cfg.contentInsets = NSDirectionalEdgeInsetsZero;
+    UIButton *more = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
+    more.accessibilityLabel = WQLocalizedNullable(@"Favorites");
+    __weak typeof(self) weakSelf = self;
+    more.menu = [UIMenu menuWithChildren:@[[UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
+        BOOL onTop = [NSUserDefaults.standardUserDefaults boolForKey:kWQFavoritesOnTopPref];
+        UIAction *top = [UIAction actionWithTitle:WQLocalizedNullable(@"Show at the Top") image:[UIImage systemImageNamed:@"arrow.up.to.line"]
+                                       identifier:nil handler:^(UIAction *__unused a) {
+            [NSUserDefaults.standardUserDefaults setBool:!onTop forKey:kWQFavoritesOnTopPref];
+            [UIView animateWithDuration:0.25 animations:^{
+                [weakSelf placeFavorites];
+                [weakSelf.view layoutIfNeeded];
+            }];
+        }];
+        top.state = onTop ? UIMenuElementStateOn : UIMenuElementStateOff;
+        if (wq_favorites().count < 2) { completion(@[top]); return; }
+        UIAction *order = [UIAction actionWithTitle:WQLocalizedNullable(@"Edit Order…") image:[UIImage systemImageNamed:@"arrow.up.arrow.down"]
+                                         identifier:nil handler:^(UIAction *__unused a) { [weakSelf editFavoritesOrder]; }];
+        completion(@[order, top]);
+    }]]];
+    more.showsMenuAsPrimaryAction = YES;
+    [header addArrangedSubview:more];
+    return header;
+}
+
+// Issue #123: the Favorites list in Edit mode; Home rebuilds the row when
+// it comes back (viewWillAppear).
+- (void)editFavoritesOrder
+{
+    WQFavoritesViewController *list = [WQFavoritesViewController new];
+    list.startsEditing = YES;
+    [self.navigationController pushViewController:list animated:YES];
+}
+
+- (void)placeFavorites
+{
+    if (!_favoritesHeader || !_favoritesRail || !_favoritesList) return;
+    for (UIView *view in @[_favoritesHeader, _favoritesRail, _favoritesList]) {
+        [_contentStack removeArrangedSubview:view];
+        [view removeFromSuperview];
+    }
+    BOOL onTop = [NSUserDefaults.standardUserDefaults boolForKey:kWQFavoritesOnTopPref];
+    NSUInteger index = [_contentStack.arrangedSubviews indexOfObject:_homeSections];
+    if (index == NSNotFound) index = _contentStack.arrangedSubviews.count;
+    else if (!onTop) index++;   // after Tools, or before Containers
+    [_contentStack insertArrangedSubview:_favoritesHeader atIndex:index];
+    [_contentStack insertArrangedSubview:_favoritesRail atIndex:index + 1];
+    [_contentStack insertArrangedSubview:_favoritesList atIndex:index + 2];
+    // Minimal's rows sit under their header like Containers'.
+    [_contentStack setCustomSpacing:_homeLayout == WQHomeLayoutMinimal ? 10 : 16 afterView:_favoritesHeader];
+}
+
+- (void)viewDidLayoutSubviews
+{
+    [super viewDidLayoutSubviews];
+    if (_homeLayout != WQHomeLayoutDefault && (_wideHome != self.hasWideHome || _tallHome != self.hasTallHome)) [self refreshHomeLayout];
+    [self layoutHero];
+    CGFloat bottom = wq_content_bottom_inset(self);
+    if (fabs(_scroll.contentInset.bottom - bottom) < 0.5) return;
+    _scroll.contentInset = UIEdgeInsetsMake(0, 0, bottom, 0);
+    _scroll.verticalScrollIndicatorInsets = UIEdgeInsetsMake(0, 0, bottom, 0);
+}
+
 - (UIView *)buildFavoritesRail
 {
     UIScrollView *rail = [[UIScrollView alloc] initWithFrame:CGRectZero];
@@ -6285,9 +9229,11 @@ static void wq_apply_design(void);
     _favoritesStack.translatesAutoresizingMaskIntoConstraints = NO;
     _favoritesStack.axis = UILayoutConstraintAxisHorizontal;
     _favoritesStack.spacing = 7;
+    _favoritesStack.alignment = UIStackViewAlignmentCenter;
     [rail addSubview:_favoritesStack];
+    _favoritesRailHeight = [rail.heightAnchor constraintEqualToConstant:38];
     [NSLayoutConstraint activateConstraints:@[
-        [rail.heightAnchor constraintEqualToConstant:38],
+        _favoritesRailHeight,
         [_favoritesStack.topAnchor constraintEqualToAnchor:rail.contentLayoutGuide.topAnchor],
         [_favoritesStack.bottomAnchor constraintEqualToAnchor:rail.contentLayoutGuide.bottomAnchor],
         [_favoritesStack.leadingAnchor constraintEqualToAnchor:rail.contentLayoutGuide.leadingAnchor],
@@ -6323,7 +9269,11 @@ static void wq_apply_design(void);
         [rows.trailingAnchor constraintEqualToAnchor:glass.contentView.trailingAnchor constant:-10],
     ]];
     _systemRows = rows;
+    _systemGlass = glass;
     [stack addArrangedSubview:glass];
+    _systemCards = [UIStackView new];
+    _systemCards.axis = UILayoutConstraintAxisVertical;
+    [stack addArrangedSubview:_systemCards];
     [_contentStack addArrangedSubview:stack];
     [_contentStack setCustomSpacing:16 afterView:stack];
 }
@@ -6333,11 +9283,46 @@ static void wq_apply_design(void);
     // NVD 2.1: footer is one line only — no author links, no worse_query
     // credit (those stay in LICENSE / README, not in the app).
     UILabel *version = [UILabel new];
-    version.text = [NSString stringWithFormat:@"NVD Files %@ by NVD",
-                    NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?"];
-    version.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
+    version.text = wq_app_version_line();
+    // One step above the credits and the empty Favorites hint (Footnote).
+    version.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleSubheadline]
+        scaledFontForFont:[UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightRegular]];
+    version.adjustsFontForContentSizeCategory = YES;
     version.textColor = UIColor.tertiaryLabelColor;
     version.textAlignment = NSTextAlignmentCenter;
+
+    UIButtonConfiguration *linkCfg = [UIButtonConfiguration plainButtonConfiguration];
+    linkCfg.title = @"GitHub";
+    linkCfg.image = [UIImage systemImageNamed:@"chevron.left.forwardslash.chevron.right"];
+    linkCfg.imagePadding = 4;
+    linkCfg.buttonSize = UIButtonConfigurationSizeSmall;
+    linkCfg.baseForegroundColor = UIColor.secondaryLabelColor;
+    UIButton *github = [UIButton buttonWithConfiguration:linkCfg primaryAction:[UIAction actionWithHandler:^(UIAction *__unused a) {
+        [UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://github.com/kolbicz"] options:@{} completionHandler:nil];
+    }]];
+
+    UIButtonConfiguration *xcfg = [UIButtonConfiguration plainButtonConfiguration];
+    xcfg.title = @"@_kolbicz";
+    xcfg.image = [UIImage systemImageNamed:@"at"];
+    xcfg.imagePadding = 4;
+    xcfg.buttonSize = UIButtonConfigurationSizeSmall;
+    xcfg.baseForegroundColor = UIColor.secondaryLabelColor;
+    UIButton *x = [UIButton buttonWithConfiguration:xcfg primaryAction:[UIAction actionWithHandler:^(UIAction *__unused a) {
+        [UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://x.com/_kolbicz"] options:@{} completionHandler:nil];
+    }]];
+
+    UIStackView *links = [[UIStackView alloc] initWithArrangedSubviews:@[github, x]];
+    links.axis = UILayoutConstraintAxisHorizontal;
+    links.spacing = 12;
+    links.alignment = UIStackViewAlignmentCenter;
+
+    UIButtonConfiguration *creditCfg = [UIButtonConfiguration plainButtonConfiguration];
+    creditCfg.attributedTitle = [[NSAttributedString alloc] initWithString:wq_credit_line()
+        attributes:@{NSFontAttributeName: [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote]}];
+    creditCfg.titleAlignment = UIButtonConfigurationTitleAlignmentCenter;
+    creditCfg.buttonSize = UIButtonConfigurationSizeSmall;
+    creditCfg.baseForegroundColor = UIColor.tertiaryLabelColor;
+    UIButton *credit = wq_credit_button(creditCfg);
 
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[version]];
     stack.axis = UILayoutConstraintAxisVertical;
@@ -6348,17 +9333,7 @@ static void wq_apply_design(void);
 
 - (void)rebuildLocations
 {
-    NSMutableArray<NSArray<NSString *> *> *locations = [@[
-        @[@"App Data", @"/private/var/mobile/Containers/Data/Application", @"square.grid.2x2"],
-        @[@"App Groups", @"/private/var/mobile/Containers/Shared/AppGroup", @"square.stack.3d.up"],
-        @[@"Extension Data", @"/private/var/mobile/Containers/Data/PluginKitPlugin", @"puzzlepiece.extension"],
-        @[@"Internal Daemons", @"/private/var/mobile/Containers/Data/InternalDaemon", @"gearshape.2"],
-    ] mutableCopy];
-    if (wq_app_bundles_reachable())
-        [locations addObject:@[@"App Bundles", @"/private/var/containers/Bundle/Application", @"app.badge"]];
-    if (wq_system_areas_reachable())
-        [locations addObject:@[@"System Data", @"/private/var/containers/Data/System", @"cpu"]];
-    _locations = locations;
+    _locations = wq_container_locations();
 }
 
 - (NSString *)shortPath:(NSString *)path
@@ -6380,7 +9355,7 @@ static void wq_apply_design(void);
     if ([title isEqualToString:@"Extension Data"]) return @"orange";
     if ([title isEqualToString:@"Internal Daemons"]) return @"mint";
     if ([title isEqualToString:@"App Bundles"]) return @"sky";
-    if ([title isEqualToString:@"System Data"]) return @"indigo";
+    if ([title isEqualToString:@"System Data"]) return @"pink";
     return @"blue";
 }
 
@@ -6418,6 +9393,11 @@ static void wq_apply_design(void);
                                       handler:^(UIAction *__unused a) {
         wq_alert(weakSelf, title, WQVerbatim(path));
     }];
+    if (wq_windows_available()) {
+        UIAction *window = [UIAction actionWithTitle:WQLocalizedNullable(@"Open in New Window") image:[UIImage systemImageNamed:@"plus.square.on.square"]
+                                          identifier:nil handler:^(UIAction *__unused a) { wq_open_in_new_window(weakSelf, path, title, NO); }];
+        return [UIMenu menuWithTitle:@"" children:@[open, window, favorite, copy, info]];
+    }
     return [UIMenu menuWithTitle:@"" children:@[open, favorite, copy, info]];
 }
 
@@ -6444,7 +9424,12 @@ static void wq_apply_design(void);
         card.metaLabel.textAlignment = NSTextAlignmentLeft;
         [cards addObject:card];
     }
-    for (NSUInteger i = 0; i < cards.count; i += 2) {
+    BOOL singleColumn = _homeLayout == WQHomeLayoutMinimal || (_homeLayout == WQHomeLayoutFlow && !_wideHome);
+    for (NSUInteger i = 0; i < cards.count; i += singleColumn ? 1 : 2) {
+        if (singleColumn || (_homeLayout == WQHomeLayoutFlow && i + 1 == cards.count)) {
+            [_containersStack addArrangedSubview:cards[i]];
+            continue;
+        }
         WQPrismCardView *left = cards[i];
         UIView *right = (i + 1 < cards.count) ? cards[i + 1] : [UIView new];
         UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[left, right]];
@@ -6453,9 +9438,10 @@ static void wq_apply_design(void);
         row.distribution = UIStackViewDistributionFillEqually;
         [_containersStack addArrangedSubview:row];
     }
-    if (!wq_system_areas_reachable()) {
+    NSString *areasNote = wq_unreachable_areas_note();
+    if (areasNote) {
         UILabel *note = [UILabel new];
-        note.text = WQLocalized(@"On iOS 26, System Data and System Groups can't be reached (the technique covers them on iOS 27 only), and Internal Daemons need a scan of every file id: the first one can take most of an hour on a well-used device, later ones only check new files.");
+        note.text = areasNote;
         note.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
         note.adjustsFontForContentSizeCategory = YES;
         note.textColor = UIColor.secondaryLabelColor;
@@ -6466,55 +9452,137 @@ static void wq_apply_design(void);
 
 - (void)rebuildFavorites
 {
-    for (UIView *view in _favoritesStack.arrangedSubviews) {
-        [_favoritesStack removeArrangedSubview:view];
-        [view removeFromSuperview];
+    for (UIStackView *stack in @[_favoritesStack, _favoritesList]) {
+        for (UIView *view in stack.arrangedSubviews) {
+            [stack removeArrangedSubview:view];
+            [view removeFromSuperview];
+        }
     }
+    // Minimal draws Favorites as rows, like Containers and Tools; the other
+    // layouts keep the scrolling pills or Flow cards.
+    BOOL rows = _homeLayout == WQHomeLayoutMinimal;
+    _favoritesRail.hidden = rows;
+    _favoritesList.hidden = !rows;
+    if (_favoritesHeader.superview) [_contentStack setCustomSpacing:rows ? 10 : 16 afterView:_favoritesHeader];
     NSArray<NSDictionary *> *favorites = wq_favorites();
     if (!favorites.count) {
         UILabel *empty = [UILabel new];
         empty.text = WQLocalizedNullable(@"Add a folder from its More menu.");
-        empty.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
+        empty.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        empty.adjustsFontForContentSizeCategory = YES;
+        empty.numberOfLines = 0;
         empty.textColor = UIColor.tertiaryLabelColor;
-        [_favoritesStack addArrangedSubview:empty];
+        [rows ? _favoritesList : _favoritesStack addArrangedSubview:empty];
         return;
     }
     __weak typeof(self) weakSelf = self;
+    BOOL flow = _homeLayout == WQHomeLayoutFlow;
+    _favoritesStack.spacing = flow ? 10 : 7;
+    _favoritesRailHeight.constant = flow ? 52 : 38;
     for (NSDictionary *entry in favorites) {
         NSString *path = entry[@"path"];
         if (![path isKindOfClass:NSString.class]) continue;
-        UIButtonConfiguration *cfg = [UIButtonConfiguration tintedButtonConfiguration];
-        cfg.title = entry[@"title"] ?: path.lastPathComponent;
-        cfg.image = [UIImage systemImageNamed:@"star.fill"];
-        cfg.imagePadding = 4;
-        cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-        cfg.buttonSize = UIButtonConfigurationSizeSmall;
-        UIButton *button = [UIButton buttonWithConfiguration:cfg primaryAction:[UIAction actionWithHandler:^(UIAction *__unused a) {
+        UIAction *tap = [UIAction actionWithHandler:^(UIAction *__unused a) {
             [weakSelf openPath:path title:entry[@"title"] ?: path.lastPathComponent];
-        }]];
-        button.tintColor = UIColor.systemOrangeColor;
+        }];
+        NSString *rowTitle = entry[@"title"] ?: path.lastPathComponent;
+        UIMenu *(^menuFor)(void) = ^UIMenu * {
+            UIAction *open = [UIAction actionWithTitle:WQLocalizedNullable(@"Open") image:[UIImage systemImageNamed:@"folder"] identifier:nil
+                                               handler:^(UIAction *__unused a) { [weakSelf openPath:path title:rowTitle]; }];
+            UIAction *copy = [UIAction actionWithTitle:WQLocalizedNullable(@"Copy Path") image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil
+                                               handler:^(UIAction *__unused a) { UIPasteboard.generalPasteboard.string = path; }];
+            UIAction *remove = [UIAction actionWithTitle:WQLocalized(@"Remove from Favorites") image:[UIImage systemImageNamed:@"star.slash"] identifier:nil
+                                                 handler:^(UIAction *__unused a) {
+                wq_set_favorite(path, nil, NO, NO);
+                [weakSelf rebuildFavorites];
+            }];
+            remove.attributes = UIMenuElementAttributesDestructive;
+            UIAction *window = [UIAction actionWithTitle:WQLocalizedNullable(@"Open in New Window") image:[UIImage systemImageNamed:@"plus.square.on.square"]
+                                              identifier:nil handler:^(UIAction *__unused a) { wq_open_in_new_window(weakSelf, path, rowTitle, NO); }];
+            return [UIMenu menuWithTitle:rowTitle children:wq_windows_available() ? @[open, window, copy, remove] : @[open, copy, remove]];
+        };
+        if (rows) {
+            WQPrismCardView *card = [[WQPrismCardView alloc] initWithTitle:rowTitle meta:[self shortPath:path]
+                                                                    symbol:@"star" tone:@"amber" compact:NO];
+            [card addAction:tap forControlEvents:UIControlEventTouchUpInside];
+            card.moreButton.menu = menuFor();
+            card.metaLabel.semanticContentAttribute = UISemanticContentAttributeForceLeftToRight;
+            card.metaLabel.textAlignment = NSTextAlignmentLeft;
+            card.accessibilityIdentifier = @"favorite-row";
+            [_favoritesList addArrangedSubview:card];
+            continue;
+        }
+        UIButton *button;
+        if (flow) {
+            button = [[WQFlowFavoriteButton alloc] initWithTitle:entry[@"title"] ?: path.lastPathComponent];
+            [button addAction:tap forControlEvents:UIControlEventTouchUpInside];
+            [button.heightAnchor constraintEqualToConstant:52].active = YES;
+        } else {
+            UIButtonConfiguration *cfg = [UIButtonConfiguration tintedButtonConfiguration];
+            cfg.title = entry[@"title"] ?: path.lastPathComponent;
+            cfg.image = [UIImage systemImageNamed:@"star.fill"];
+            cfg.imagePadding = 4;
+            cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+            cfg.buttonSize = UIButtonConfigurationSizeSmall;
+            button = [UIButton buttonWithConfiguration:cfg primaryAction:tap];
+            button.tintColor = UIColor.systemOrangeColor;
+        }
+        // Long press: the menu; a tap still opens the folder.
+        button.menu = menuFor();
+        button.showsMenuAsPrimaryAction = NO;
         [_favoritesStack addArrangedSubview:button];
     }
 }
 
 - (void)rebuildSystem
 {
-    for (UIView *view in _systemRows.arrangedSubviews) {
-        [_systemRows removeArrangedSubview:view];
-        [view removeFromSuperview];
+    for (UIStackView *stack in @[_systemRows, _systemCards]) {
+        for (UIView *view in stack.arrangedSubviews) {
+            [stack removeArrangedSubview:view];
+            [view removeFromSuperview];
+        }
     }
     BOOL hasRows = NO;
-    if (wq_system_areas_reachable()) {
+    BOOL cards = _homeLayout != WQHomeLayoutDefault;
+    _systemGlass.hidden = cards;
+    _systemCards.hidden = !cards;
+    if (cards && wq_system_areas_offered()) {
+        // The same cards as Containers, so the layout reads as one list.
+        hasRows = YES;
+        NSArray<NSArray *> *items = @[
+            @[WQLocalizedNullable(@"System Data"), @"/containers/Data/System", @"cpu", @"pink", NSStringFromSelector(@selector(openSystemData))],
+            @[WQLocalizedNullable(@"System Groups"), @"MobileGestalt · Supervision", @"lock.square.stack", @"amber", NSStringFromSelector(@selector(openSystemGroups))],
+        ];
+        NSMutableArray<WQPrismCardView *> *made = [NSMutableArray new];
+        for (NSArray *item in items) {
+            WQPrismCardView *card = [[WQPrismCardView alloc] initWithTitle:item[0] meta:item[1] symbol:item[2] tone:item[3] compact:NO];
+            card.moreButton.hidden = YES;
+            [card addTarget:self action:NSSelectorFromString(item[4]) forControlEvents:UIControlEventTouchUpInside];
+            [made addObject:card];
+        }
+        _systemCards.spacing = _homeLayout == WQHomeLayoutMinimal ? 0 : 10;
+        if (_wideHome) {
+            // Two columns, lined up with Containers | Tools (Minimal) or the card grid (Flow).
+            UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:made];
+            row.axis = UILayoutConstraintAxisHorizontal;
+            row.alignment = UIStackViewAlignmentTop;
+            row.spacing = _homeLayout == WQHomeLayoutMinimal ? 32 : 10;
+            row.distribution = UIStackViewDistributionFillEqually;
+            [_systemCards addArrangedSubview:row];
+        } else {
+            for (WQPrismCardView *card in made) [_systemCards addArrangedSubview:card];
+        }
+    } else if (wq_system_areas_offered()) {
         hasRows = YES;
         [_systemRows addArrangedSubview:[self systemRowWithTitle:WQLocalizedNullable(@"System Data")
                                                          subtitle:@"/containers/Data/System"
                                                            symbol:@"cpu"
-                                                             tone:@"indigo"
+                                                             tone:@"pink"
                                                          selector:@selector(openSystemData)]];
         [_systemRows addArrangedSubview:[self systemRowWithTitle:WQLocalizedNullable(@"System Groups")
                                                          subtitle:@"MobileGestalt · Supervision"
                                                            symbol:@"lock.square.stack"
-                                                             tone:@"violet"
+                                                             tone:@"amber"
                                                          selector:@selector(openSystemGroups)]];
     }
     _systemSection.hidden = !hasRows;
@@ -6598,6 +9666,7 @@ static void wq_apply_design(void);
 
 - (void)openTab:(NSInteger)index
 {
+    // Each window has its own tabs (#121): the tool's tab of this window.
     if (self.tabBarController) {
         self.tabBarController.selectedIndex = index;
         return;
@@ -6639,40 +9708,15 @@ static void wq_apply_design(void);
         sheet.prefersGrabberVisible = YES;
         sheet.preferredCornerRadius = 32;
     }
+    // Asks before a swipe closes an editor with unsaved changes.
+    nav.presentationController.delegate = nav;
     [self presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)goToPath
 {
-    UIAlertController *alert = wq_alert_controller(@"Go to Path", @"A folder or file path", UIAlertControllerStyleAlert);
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *f) {
-        wq_go_to_path_prefill(f);
-        f.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        f.autocorrectionType = UITextAutocorrectionTypeNo;
-        f.clearButtonMode = UITextFieldViewModeAlways;
-    }];
-    [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:wq_alert_action(@"Open", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
-        NSString *path = alert.textFields.firstObject.text.stringByStandardizingPath;
-        if (![path hasPrefix:@"/"]) return;
-        [NSUserDefaults.standardUserDefaults setObject:path forKey:kWQLastGoToPathPref];
-        dispatch_async(wq_io(), ^{
-            struct stat st;
-            BOOL exists = wq_stat(path, &st);
-            BOOL isDir = exists && S_ISDIR(st.st_mode);
-            if (exists && S_ISLNK(st.st_mode)) {
-                struct stat target;
-                isDir = stat(path.fileSystemRepresentation, &target) == 0 && S_ISDIR(target.st_mode);
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!exists) { wq_alert(weakSelf, @"Not found", path); return; }
-                if (!isDir) { wq_open_file(weakSelf.navigationController, path, NO, WQOpenAuto); return; }
-                [weakSelf openPath:path title:nil];
-            });
-        });
-    })];
-    [self presentViewController:alert animated:YES completion:nil];
+    wq_present_go_to_path(self, ^(NSString *path) { [weakSelf openPath:path title:nil]; });
 }
 
 // MARK: Access check
@@ -6737,8 +9781,18 @@ static void wq_apply_design(void);
         : [NSString stringWithFormat:@"%@\n%@", wq_device_line(), WQLocalizedNullable(@"No App Group")];
     _quickButton.enabled = !_checkingAccess;
     UIButtonConfiguration *cfg = _quickButton.configuration;
-    cfg.attributedTitle = WQPrismButtonTitle(_checkingAccess ? WQLocalizedNullable(@"Checking access…") : WQLocalizedNullable(@"Quick Check"));
+    // Title and icon stay as they are: "Checking access…" took two lines in
+    // this narrow column, and the activity indicator is a different size
+    // than the arrow, so the card jumped while the check ran. The status
+    // pill above says it is checking; the arrow turns meanwhile (iOS 18+).
+    cfg.attributedTitle = WQPrismButtonTitle(WQLocalizedNullable(@"Quick Check"));
     _quickButton.configuration = cfg;
+    if (@available(iOS 18.0, *)) {
+        UIImageView *arrow = _quickButton.imageView;
+        [arrow removeAllSymbolEffects];
+        if (_checkingAccess)
+            [arrow addSymbolEffect:[NSSymbolRotateEffect effect] options:[NSSymbolEffectOptions optionsWithRepeating] animated:YES];
+    }
 }
 
 - (BOOL)healthFailureCanPresent
@@ -6771,7 +9825,10 @@ static void wq_apply_design(void);
         [weakSelf rebuildContainers];
         [weakSelf rebuildSystem];
         [weakSelf updateHealthUI];
-        if (wq_health_worst(passed) == WQHealthWarning) [weakSelf showHealthWarnings:passed then:nil];
+        // The window's folders were waiting for a passed check (Try Again).
+        __weak typeof(self) weakReopen = weakSelf;
+        if (wq_health_worst(passed) != WQHealthWarning ||
+            ![weakSelf showHealthWarnings:passed then:^{ [weakReopen reopenLastFolder]; }]) [weakSelf reopenLastFolder];
     };
     WQNavigationController *nav = [[WQNavigationController alloc] initWithRootViewController:health];
     nav.modalPresentationStyle = UIModalPresentationFullScreen;
@@ -6791,6 +9848,9 @@ static void wq_apply_design(void);
 {
     NSDictionary *last = _reopenFolder;
     _reopenFolder = nil;
+    // The window in front brings back its folders (#121); before windows
+    // there was only the last folder.
+    if (wq_windows_reopen(self)) return;
     wq_start_screen_reopen(self, last);
 }
 
@@ -6821,8 +9881,262 @@ static void wq_confirm_reset_access_cache(UIViewController *host, void (^done)(v
     [host presentViewController:alert animated:YES completion:nil];
 }
 
-static NSString *const kWQTroubleshootingFooter =
+static NSString *const kWQTroubleshootingHotdogFooter =
+    @"hotd0g Local Setup: on iOS 18 and iOS 27 hotd0g needs a FileProvider bookmark; iOS 15/16/17 need none. With iCloud Drive off, choose a folder under On My iPhone once; the selected folder is not read. Where worse_query already works, this is optional — only for hotd0g's faster direct listing. On iOS 18 and patched iOS 27.3, NVD Files lists app folders through hotd0g instead of scanning all files.";
+static NSString *const kWQTroubleshootingResetFooter =
     @"Reset Access Cache: use it when folders stay empty or the startup check says sandbox access failed. It repairs NVD Files' own cache folder in its App Group; nothing is deleted.";
+
+// Two keys: the Reset paragraph is already translated in every table.
+static NSString *wq_troubleshooting_footer(void)
+{
+    return [NSString stringWithFormat:@"%@\n\n%@",
+            WQLocalized(kWQTroubleshootingHotdogFooter), WQLocalized(kWQTroubleshootingResetFooter)];
+}
+
+// The sandbox-escape route names, for the Troubleshooting row and its chooser.
+// They are localization keys; wq_access_route_label keeps the raw names for
+// the Log.
+static NSString *wq_access_route_name(WQAccessRoute route)
+{
+    return route == WQAccessRoutePreferHotdog ? WQLocalized(@"Prefer hotd0g")
+         : route == WQAccessRouteWorseQueryOnly ? WQLocalized(@"worse_query only")
+         : WQLocalized(@"Automatic");
+}
+
+// Whether there is a route to choose. Where worse_query can't work (iOS
+// 15-18, patched iOS 27.3+, no App Group), Automatic and Prefer hotd0g both
+// mean hotd0g and worse_query only can't work: the row just says hotd0g and
+// offers no menu.
+static BOOL wq_access_route_choosable(void)
+{
+    return wq_worse_query_available();
+}
+
+static UIViewController *wq_top_view_controller(void);
+// On iOS 15/16/17/18 worse_query does not exist, so a persisted "worse_query only"
+// preference is shown (and treated) as Automatic: hotd0g is the only route.
+static WQAccessRoute wq_effective_access_route(void)
+{
+    WQAccessRoute route = wq_access_route();
+    if (!wq_worse_query_available() && route == WQAccessRouteWorseQueryOnly) return WQAccessRouteAuto;
+    return route;
+}
+
+// The Troubleshooting row: the route in use, and whether it opens a menu.
+static void wq_configure_access_route_row(UITableViewCell *cell)
+{
+    UIListContentConfiguration *v = [UIListContentConfiguration valueCellConfiguration];
+    v.text = WQLocalized(@"Access Route");
+    v.image = [UIImage systemImageNamed:@"arrow.triangle.branch"];
+    BOOL choosable = wq_access_route_choosable();
+    v.secondaryText = choosable ? wq_access_route_name(wq_effective_access_route()) : WQVerbatim(@"hotd0g");
+    cell.contentConfiguration = v;
+    cell.accessoryType = choosable ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
+    cell.selectionStyle = choosable ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+}
+
+static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void (^done)(void));
+static void wq_test_hotdog_carrier(UIViewController *host, void (^finish)(BOOL ok, NSUInteger count, NSString *status));
+
+// Access Route chooser (Settings → Troubleshooting, both designs). Lets a
+// tester force hotd0g on a device where worse_query would otherwise win, so
+// its grant can actually be exercised. `source` anchors the popover on iPad;
+// `done` refreshes the row's shown value.
+static void wq_choose_access_route(UIViewController *host, UIView *source, void (^done)(void))
+{
+    UIAlertController *sheet = wq_alert_controller(@"Access Route",
+        @"Which sandbox-escape primitive reaches files. Automatic uses worse_query and falls back to hotd0g; Prefer hotd0g tries hotd0g first; worse_query only never uses it. On iOS 15/16/17/18 worse_query does not exist, so hotd0g is always used (on iOS 18 it needs a FileProvider carrier; iOS 15/16/17 need none). Where worse_query works, Prefer hotd0g keeps using worse_query if hotd0g has no carrier, so it never asks for a folder.",
+        UIAlertControllerStyleActionSheet);
+    WQAccessRoute current = wq_effective_access_route();
+    BOOL canUseWorseQuery = wq_worse_query_available();
+    const WQAccessRoute routes[] = { WQAccessRouteAuto, WQAccessRoutePreferHotdog, WQAccessRouteWorseQueryOnly };
+    for (NSUInteger i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
+        WQAccessRoute r = routes[i];
+        if (r == WQAccessRouteWorseQueryOnly && !canUseWorseQuery) continue;   // it cannot work below iOS 26
+        NSString *title = r == current ? [wq_access_route_name(r) stringByAppendingString:@"  ✓"] : wq_access_route_name(r);
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *__unused a) {
+            wq_set_access_route(r);
+            if (done) done();
+            // hotd0g is the only route on iOS 18/17 (and patched 27.3+), and
+            // Prefer hotd0g needs it everywhere: run the setup or a real test
+            // now, instead of leaving the user with an unexplained empty list.
+            BOOL needsHotdog = r != WQAccessRouteWorseQueryOnly &&
+                (r == WQAccessRoutePreferHotdog || !wq_worse_query_available());
+            if (!needsHotdog) return;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                UIViewController *top = wq_top_view_controller();
+                if (!top) return;
+                // Test first: the automatic carrier (iCloud Drive) or, on iOS
+                // 16/17, no carrier at all may be enough. The folder picker is
+                // forced only where hotd0g is the ONLY route (worse_query
+                // unavailable). Where worse_query works, hotd0g is just a
+                // speed-up, so a missing carrier silently keeps worse_query's
+                // listing instead of nagging for a folder.
+                BOOL essential = !wq_worse_query_available();
+                wq_test_hotdog_carrier(top, ^(BOOL ok, NSUInteger count, NSString *status) {
+                    UIViewController *presenter = wq_top_view_controller();
+                    if (!presenter) return;
+                    (void)count;
+                    if (ok) {
+                        // Success is silent: the folder lists refreshing is
+                        // confirmation enough. Only failures need an alert.
+                    } else if (essential && !wq_hotdog_plain_bookmark_available() &&
+                               wq_hotdog_carrier_state() == WQHotdogCarrierMissing) {
+                        wq_setup_hotdog_carrier(presenter, nil, done);
+                    } else if (essential) {
+                        wq_alert(presenter, @"hotd0g Can't Connect",
+                            WQVerbatim(WQLocalizedFormat(@"%@\n\nSee Log for details.", status)));
+                    } else {
+                        // worse_query still provides access; don't ask for a folder.
+                        wq_alert(presenter, @"Using worse_query",
+                            @"hotd0g couldn't list the folders without a carrier, so NVD Files keeps using worse_query, which already works here. For the faster direct listing, set up a folder in hotd0g Local Setup.");
+                    }
+                });
+            });
+        }]];
+    }
+    [sheet addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+    sheet.popoverPresentationController.sourceView = source ?: host.view;
+    sheet.popoverPresentationController.sourceRect = (source ?: host.view).bounds;
+    [host presentViewController:sheet animated:YES completion:nil];
+}
+
+// The picker needs a delegate that outlives the alert which introduced it.
+// Only one setup picker can be active; selecting another item simply replaces
+// the saved carrier after the previous picker has finished.
+@interface WQHotdogCarrierPicker : NSObject <UIDocumentPickerDelegate>
+@property (nonatomic, copy, nullable) void (^completion)(BOOL saved, NSString *error);
+@end
+
+static WQHotdogCarrierPicker *gHotdogCarrierPicker;
+
+@implementation WQHotdogCarrierPicker
+
+- (void)finish:(BOOL)saved error:(NSString *)error
+{
+    void (^completion)(BOOL, NSString *) = self.completion;
+    self.completion = nil;
+    if (gHotdogCarrierPicker == self) gHotdogCarrierPicker = nil;
+    if (completion) completion(saved, error);
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
+{
+    BOOL saved = urls.firstObject && wq_hotdog_set_carrier_url(urls.firstObject);
+    NSString *error = saved ? nil : @"The selected item did not provide a FileProvider bookmark. Choose a folder under On My iPhone or another file provider. See Log for details.";
+    [self finish:saved error:error];
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller
+{
+    [self finish:NO error:nil];
+}
+
+@end
+
+static void wq_configure_hotdog_carrier_row(UITableViewCell *cell)
+{
+    UIListContentConfiguration *v = [UIListContentConfiguration valueCellConfiguration];
+    v.text = WQLocalized(@"hotd0g Local Setup");
+    v.image = [UIImage systemImageNamed:@"folder.badge.plus"];
+    // No signature check here: hotd0g connected with development and
+    // distribution signatures, with and without com.apple.developer.siri
+    // (iPadOS 27.0.1), so only a real connection attempt can tell.
+    if (wq_hotdog_plain_bookmark_available()) {
+        // iOS 15-17 resolve a plain bookmark without a carrier (README and
+        // device tests); asking for a folder there is wrong. Checking this
+        // before the carrier state also avoids bookmark I/O on the main thread.
+        v.secondaryText = WQLocalized(@"No folder needed");
+    } else {
+        WQHotdogCarrierState carrier = wq_hotdog_carrier_state();
+        switch (carrier) {
+            case WQHotdogCarrierReady: v.secondaryText = WQLocalized(@"Ready"); break;
+            // Mobile Documents has entries; whether one is a carrier only the
+            // full search tells (a grant, the Health check or Test Connection).
+            case WQHotdogCarrierUnchecked: v.secondaryText = WQLocalized(@"Not checked yet"); break;
+            case WQHotdogCarrierMissing: v.secondaryText = WQLocalized(@"Choose On My iPhone folder"); break;
+        }
+    }
+    cell.contentConfiguration = v;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+}
+
+// Connect, resolve a grant and list the app folders, off the main thread.
+// Used right after a picker result and by the Access Route chooser so the
+// answer is a real result (not "it should work").
+static void wq_test_hotdog_carrier(UIViewController *host, void (^finish)(BOOL ok, NSUInteger count, NSString *status))
+{
+    UIAlertController *waiting = wq_alert_controller(@"Testing hotd0g", @"Connecting to Siri Shortcuts and listing the app folders…", UIAlertControllerStyleAlert);
+    [host presentViewController:waiting animated:YES completion:nil];
+    // The listing can get stuck in hotd0g's inode walk if the Shortcuts
+    // daemon is slow to answer. Report on whichever comes first — the result
+    // or a deadline — so the alert never hangs. settle runs once, on the main
+    // thread; the background work still finishes and its result is dropped.
+    __block BOOL settled = NO;
+    void (^settle)(BOOL, NSUInteger, NSString *) = ^(BOOL ok, NSUInteger count, NSString *status) {
+        if (settled) return;
+        settled = YES;
+        // Only the waiting alert is closed. When it never got on screen,
+        // asking `host` to dismiss closed whatever it shows, or the
+        // Settings sheet itself.
+        UIViewController *presenter = waiting.presentingViewController;
+        if (presenter) [presenter dismissViewControllerAnimated:YES completion:^{ if (finish) finish(ok, count, status); }];
+        else if (finish) finish(ok, count, status);
+    };
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray<NSString *> *apps = wq_hotdog_list_dir(@"/private/var/mobile/Containers/Data/Application");
+        NSString *status = wq_hotdog_status();
+        dispatch_async(dispatch_get_main_queue(), ^{ settle(apps != nil, apps.count, status); });
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        settle(NO, 0, WQLocalized(@"hotd0g didn't answer in time. The Siri Shortcuts service may be slow or stuck: restart the device (or, jailbroken, kill siriactionsd) and try again; see Log."));
+    });
+}
+
+static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void (^done)(void))
+{
+    NSString *body = @"Choose any folder under On My iPhone. NVD Files saves its FileProvider bookmark for hotd0g; the folder itself is not read, copied or changed. You only need to do this again if the saved bookmark stops working.";
+    UIAlertController *intro = wq_alert_controller(@"Set Up hotd0g Without iCloud", body, UIAlertControllerStyleAlert);
+    [intro addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+    __weak UIViewController *weakHost = host;
+    [intro addAction:wq_alert_action(@"Choose Folder", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+        UIViewController *h = weakHost;
+        if (!h) return;
+        WQHotdogCarrierPicker *delegate = [WQHotdogCarrierPicker new];
+        gHotdogCarrierPicker = delegate;
+        delegate.completion = ^(BOOL saved, NSString *error) {
+            if (done) done();
+            UIViewController *presenter = weakHost;
+            if (!presenter) return;
+            if (!saved) {
+                if (error) wq_alert(presenter, @"Local Setup Failed", error);
+                return;
+            }
+            // A saved bookmark is not proof: exercise the whole chain.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                UIViewController *top = wq_top_view_controller();
+                if (!top) return;
+                wq_test_hotdog_carrier(top, ^(BOOL ok, NSUInteger count, NSString *status) {
+                    UIViewController *resultHost = wq_top_view_controller();
+                    if (!resultHost) return;
+                    (void)count;
+                    if (ok) {
+                        // Success is silent: the saved row showing "Ready" and
+                        // the folder lists filling in are confirmation enough.
+                    } else wq_alert(resultHost, @"hotd0g Still Can't Connect",
+                        WQVerbatim(WQLocalizedFormat(@"The carrier is saved, but hotd0g could not list a folder: %@\n\nSee Log for details.", status)));
+                });
+            });
+        };
+        if (!wq_present_folder_picker(h, delegate, NO)) gHotdogCarrierPicker = nil;
+    })];
+    // An alert has no popover on iPhone; these also keep the iPad presentation
+    // anchored if this changes to an action sheet later.
+    intro.popoverPresentationController.sourceView = source ?: host.view;
+    intro.popoverPresentationController.sourceRect = (source ?: host.view).bounds;
+    [host presentViewController:intro animated:YES completion:nil];
+}
 
 #pragma mark - WQ Prism settings
 
@@ -6881,7 +10195,10 @@ static NSString *const kWQTroubleshootingFooter =
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
-    return section == 0 ? 10 : section == 1 ? 6 : 1;   // row 5: Show Folder Sizes, row 6: Theme, row 7: App Store Icons, rows 8 and 9: Shortcuts read and change; section 1 row 2: Inspectors, row 4: Release Notes (NVD: Check for Updates removed)
+    // section 2: Access Route, hotd0g Local Setup, Reset Access Cache (last, and
+    // only where worse_query can run: it repairs worse_query's App Group cache)
+    // section 0, row 11: Restore Windows
+    return section == 0 ? 12 : section == 1 ? 7 : (wq_worse_query_supported_os() ? 3 : 2);
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
@@ -6891,17 +10208,18 @@ static NSString *const kWQTroubleshootingFooter =
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
-    if (section == 2) return WQLocalized(kWQTroubleshootingFooter);
+    if (section == 2) return wq_troubleshooting_footer();
     if (section == 1) return WQLocalized(@"Sharing Password: a fixed password for Wi-Fi Sharing instead of a new random one each time. It is kept in the keychain.");
     if (section != 0) return nil;
-    return [NSString stringWithFormat:@"%@\n\n%@\n\n%@\n\n%@\n\n%@\n\n%@\n\n%@",
+    return [NSString stringWithFormat:@"%@\n\n%@\n\n%@\n\n%@\n\n%@\n\n%@\n\n%@\n\n%@",
             WQLocalized(@"Allow Deleting: when off, nothing can be deleted: no Delete or swipe to delete in folders and backups, no Clear Data in Apps and no cleaning in the Cache Cleaner. Saving, moving and restoring still work.\n\nShow Item Counts: shows how many items each folder holds. Every subfolder has to be listed for this, which slows down folders with many subfolders, especially in other apps' data."),
             WQLocalized(@"Keep Data Before Restore: restoring an app or file backup first backs up what's there now, so a failed restore can be undone. When off, that backup is deleted once the restore succeeded."),
             WQLocalized(@"Reopen Last Folder: NVD Files starts in the folder you were in."),
             WQLocalized(@"Theme: the colors of the new design: the built-in ones, a color you pick, or themes you import."),
             WQLocalized(kWQFolderSizesFooter),
             WQLocalized(kWQStoreIconsFooter),
-            WQLocalized(kWQShortcutsFooter)];
+            WQLocalized(kWQShortcutsFooter),
+            WQLocalized(@"Restore Windows: all open windows come back when NVD Files starts again. When off, only the window in front does, and only with Reopen Last Folder.")];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
@@ -6929,7 +10247,20 @@ static NSString *const kWQTroubleshootingFooter =
         wq_configure_shortcuts_row(cell, c, indexPath.row == 8);
         return cell;
     }
-    if (indexPath.section == 0 && indexPath.row == 7) {
+    if (indexPath.section == 0 && indexPath.row == 11) {
+        c.text = WQLocalizedNullable(@"Restore Windows");
+        c.image = [UIImage systemImageNamed:@"square.on.square"];
+        UISwitch *toggle = [UISwitch new];
+        toggle.on = [defaults boolForKey:kWQRestoreWindowsPref];
+        [toggle addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            [defaults setBool:((UISwitch *)action.sender).isOn forKey:kWQRestoreWindowsPref];
+        }] forControlEvents:UIControlEventValueChanged];
+        cell.contentConfiguration = c;
+        cell.accessoryView = toggle;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+    if (indexPath.section == 0 && indexPath.row == 8) {
         c.text = WQLocalizedNullable(@"App Store Icons");
         c.image = [UIImage systemImageNamed:@"app.badge"];
         UISwitch *toggle = [UISwitch new];
@@ -6966,7 +10297,9 @@ static NSString *const kWQTroubleshootingFooter =
             else if (indexPath.row == 3) {
                 [defaults setBool:!on forKey:kWQReopenOffPref];
                 if (!on) [defaults removeObjectForKey:kWQLastFolderPref];
-            } else if (indexPath.row == 4) {
+            } else if (indexPath.row == 4) [defaults setBool:!on forKey:kWQUpdateCheckOffPref];
+            else if (indexPath.row == 5) {
+                if (!wq_design_switch_allowed(weakSelf, (UISwitch *)action.sender)) return;
                 // Settings is a sheet over the tabs: close it, then swap the screens.
                 wq_set_prism_enabled(on);
                 [weakSelf dismissViewControllerAnimated:YES completion:^{ wq_apply_design(); }];
@@ -6978,6 +10311,14 @@ static NSString *const kWQTroubleshootingFooter =
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
+    if (indexPath.section == 2 && indexPath.row == 0) {
+        wq_configure_access_route_row(cell);
+        return cell;
+    }
+    if (indexPath.section == 2 && indexPath.row == 1) {
+        wq_configure_hotdog_carrier_row(cell);
+        return cell;
+    }
     if (indexPath.section == 2) {
         c.text = WQLocalizedNullable(@"Reset Access Cache");
         c.image = [UIImage systemImageNamed:@"arrow.counterclockwise.circle"];
@@ -6985,14 +10326,18 @@ static NSString *const kWQTroubleshootingFooter =
         cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
-    NSArray<NSString *> *titles = @[@"Language", @"Sharing Password", @"Inspectors", @"Log", @"Release Notes", @"About"];
-    NSArray<NSString *> *symbols = @[@"globe", @"key", @"curlybraces", @"doc.plaintext", @"list.bullet.rectangle", @"info.circle"];
+    NSArray<NSString *> *titles = @[@"Language", @"Sharing Password", @"Inspectors", @"Excluded Apps", @"Log", @"Release Notes", @"About"];
+    NSArray<NSString *> *symbols = @[@"globe", @"key", @"curlybraces", @"eye.slash", @"doc.plaintext", @"list.bullet.rectangle", @"info.circle"];
     c.text = WQLocalizedNullable(titles[(NSUInteger)indexPath.row]);
     c.image = [UIImage systemImageNamed:symbols[(NSUInteger)indexPath.row]];
     if (indexPath.row == 0) c.secondaryText = wq_language_name(wq_chosen_language());
     if (indexPath.row == 1) c.secondaryText = _passwordSummary;
     if (indexPath.row == 2) c.secondaryText = _inspectorsSummary;
-    if (indexPath.row == 5) c.secondaryText = wq_app_version_line();
+    if (indexPath.row == 3) {
+        NSUInteger excluded = wq_excluded_apps().count;
+        c.secondaryText = excluded ? [NSNumberFormatter localizedStringFromNumber:@(excluded) numberStyle:NSNumberFormatterDecimalStyle] : nil;
+    }
+    if (indexPath.row == 6) c.secondaryText = wq_app_version_line();
     cell.contentConfiguration = c;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
@@ -7006,7 +10351,20 @@ static NSString *const kWQTroubleshootingFooter =
         return;
     }
     if (indexPath.section == 0) return;
-    if (indexPath.section == 2) { wq_confirm_reset_access_cache(self, nil); return; }
+    if (indexPath.section == 2) {
+        __weak typeof(self) weakSelf = self;
+        if (indexPath.row == 0) {
+            if (!wq_access_route_choosable()) return;   // only hotd0g here: nothing to choose
+            wq_choose_access_route(self, [tableView cellForRowAtIndexPath:indexPath],
+                                   ^{ [weakSelf.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone]; });
+        } else if (indexPath.row == 1) {
+            wq_setup_hotdog_carrier(self, [tableView cellForRowAtIndexPath:indexPath],
+                                    ^{ [weakSelf.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone]; });
+        } else {
+            wq_confirm_reset_access_cache(self, nil);
+        }
+        return;
+    }
     if (indexPath.row == 0) {
         [self.navigationController pushViewController:[WQLanguageViewController new] animated:YES];
     } else if (indexPath.row == 1) {
@@ -7015,12 +10373,17 @@ static NSString *const kWQTroubleshootingFooter =
     } else if (indexPath.row == 2) {
         wq_open_inspectors_folder(self.navigationController);
     } else if (indexPath.row == 3) {
-        [self.navigationController pushViewController:[WQLogViewController new] animated:YES];
+        [self.navigationController pushViewController:wq_excluded_apps_controller() animated:YES];
     } else if (indexPath.row == 4) {
+        [self.navigationController pushViewController:[WQLogViewController new] animated:YES];
+    } else if (indexPath.row == 5) {
         wq_open_release_notes(self.navigationController);
     } else {
-        // NVD 2.1: About shows only name + version (no credit line, no GitHub button).
-        UIAlertController *alert = wq_alert_controller(@"NVD Files", wq_app_version_line(), UIAlertControllerStyleAlert);
+        NSString *version = [NSString stringWithFormat:@"%@\n\n%@", wq_app_version_line(), wq_credit_line()];
+        UIAlertController *alert = wq_alert_controller(@"NVD Files", WQVerbatim(version), UIAlertControllerStyleAlert);
+        [alert addAction:wq_alert_action(@"GitHub", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+            [UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://github.com/kolbicz/WQFiles"] options:@{} completionHandler:nil];
+        })];
         [alert addAction:wq_alert_action(@"OK", UIAlertActionStyleCancel, nil)];
         [self presentViewController:alert animated:YES completion:nil];
     }
@@ -7043,7 +10406,14 @@ static NSString *const kWQTroubleshootingFooter =
     [super viewDidLoad];
     wq_prism_install_background(self);
     self.tableView.backgroundColor = [UIColor clearColor];
-    self.tableView.contentInset = UIEdgeInsetsMake(0, 0, 90, 0);
+}
+
+- (void)viewDidLayoutSubviews
+{
+    [super viewDidLayoutSubviews];
+    CGFloat bottom = wq_content_bottom_inset(self);
+    if (fabs(self.tableView.contentInset.bottom - bottom) < 0.5) return;
+    self.tableView.contentInset = UIEdgeInsetsMake(0, 0, bottom, 0);
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
@@ -7125,39 +10495,922 @@ static NSString *const kWQTroubleshootingFooter =
 
 @end
 
+#pragma mark - Windows (#121)
+
+// Several folders open at once, like Filza's windows: each window is one
+// stack of the Home tab. The tab controller shows one of them as its first
+// tab and swaps in another to switch, so the Home tab stays a
+// WQNavigationController for everything that relies on that. Which windows
+// there are, and their folders, is WQWindowList (WQWindows.m).
+
+static NSString *const kWQWindowsChanged = @"WQWindowsChanged";
+static const NSUInteger kWQWindowsKeptLive = 3;   // the window in front and the two used before it
+static const CGFloat kWQWindowCardAspect = 1.3;    // card height : width; the top of the screen, where the folder's name is
+
+// The cards' pictures, so a window not shown since launch still has one.
+static NSString *wq_window_cards_folder(void)
+{
+    NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    return [caches stringByAppendingPathComponent:@"WQWindowCards"];
+}
+
+static NSString *wq_window_card_path(NSString *identifier)
+{
+    // The identifier is a UUID made here; anything else gets no file.
+    if (![[NSUUID alloc] initWithUUIDString:identifier]) return nil;
+    return [wq_window_cards_folder() stringByAppendingPathComponent:[identifier stringByAppendingPathExtension:@"jpg"]];
+}
+
+static dispatch_queue_t wq_window_cards_queue(void)
+{
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("wq.window-cards", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
+    return queue;
+}
+
+static UITabBarItem *wq_home_tab_item(void)
+{
+    return [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Home") image:[UIImage systemImageNamed:@"house.fill"] tag:0];
+}
+
+// Each window has all four tabs (#121).
+static UITabBarItem *wq_window_tab_item(NSUInteger tab)
+{
+    switch (tab) {
+        case 1: return [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Apps") image:[UIImage systemImageNamed:@"square.grid.3x3.fill"] tag:1];
+        case 2: return [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Clean") image:[UIImage systemImageNamed:@"sparkles"] tag:2];
+        case 3: return [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Backups") image:[UIImage systemImageNamed:@"clock.arrow.circlepath"] tag:3];
+        default: return wq_home_tab_item();
+    }
+}
+
+static BOOL wq_window_folder_exists(NSString *path)
+{
+    struct stat st;
+    if (wq_stat(path, &st)) return S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode);   // a link to a folder opens like one
+    // Not readable right now is not gone: access that didn't come (a slow
+    // service, the route just changed) must not cut the window's folders
+    // for good. Only a name that isn't there does.
+    if (lstat(path.fileSystemRepresentation, &st) != 0) return !(errno == ENOENT || errno == ENOTDIR);
+    return S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode);
+}
+
+// Looking whether a window's folders are still there: not on wq_io, where it
+// would wait behind a restore or backup that runs for minutes.
+static dispatch_queue_t wq_window_check_queue(void)
+{
+    return dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+}
+
+// A window's screen above its start screen as saved, and back (#121).
+static NSDictionary *wq_window_entry(UIViewController *vc)
+{
+    if ([vc isKindOfClass:WQDirViewController.class]) return [(WQDirViewController *)vc wq_windowFolder];
+    if ([vc isKindOfClass:WQAppsViewController.class]) return @{ @"screen": @"apps" };
+    if ([vc isKindOfClass:WQCacheCleanerViewController.class]) return @{ @"screen": @"clean" };
+    if ([vc isKindOfClass:WQPrismVaultViewController.class]) return @{ @"screen": @"backups" };
+    return nil;   // Log, Settings lists, search and the like are not kept
+}
+
+static UIViewController *wq_window_tab_root(NSUInteger tab)
+{
+    switch (tab) {
+        case 1: return [WQAppsViewController new];
+        case 2: return [WQCacheCleanerViewController new];
+        case 3: return [WQPrismVaultViewController new];
+        default: return [WQPrismHomeViewController new];
+    }
+}
+
+// The screens a tab shows above its start screen, as saved.
+static NSArray<NSDictionary *> *wq_window_shown(UINavigationController *nav)
+{
+    NSMutableArray<NSDictionary *> *folders = [NSMutableArray new];
+    NSArray<UIViewController *> *stack = nav.viewControllers;
+    for (NSUInteger i = 1; i < stack.count; i++) {
+        NSDictionary *entry = wq_window_entry(stack[i]);
+        if (entry) [folders addObject:entry];
+    }
+    return folders;
+}
+
+static BOOL wq_window_navs_unsaved(NSArray<WQNavigationController *> *navs)
+{
+    for (WQNavigationController *nav in navs) if ([nav wq_editorToAskBeforeHomeSkipping:nil]) return YES;
+    return NO;
+}
+
+static UIViewController *wq_window_screen(NSDictionary *entry)
+{
+    NSString *screen = entry[@"screen"];
+    if ([screen isEqualToString:@"apps"]) return [WQAppsViewController new];
+    if ([screen isEqualToString:@"clean"]) return [WQCacheCleanerViewController new];
+    if ([screen isEqualToString:@"backups"]) return [WQPrismVaultViewController new];
+    if (screen) return nil;
+    WQDirViewController *dir = [[WQDirViewController alloc] initWithPath:entry[@"path"]
+                                                                   title:entry[@"titleKey"] ? WQLocalized(entry[@"titleKey"]) : entry[@"title"]];
+    dir.readOnly = [entry[@"readOnly"] boolValue];
+    return dir;
+}
+
+// The name and second line of a window's card.
+static NSString *wq_window_entry_title(NSDictionary *entry)
+{
+    NSString *screen = entry[@"screen"];
+    if (!entry) return WQLocalized(@"Home");
+    if (!screen) return entry[@"titleKey"] ? WQLocalized(entry[@"titleKey"]) : entry[@"title"];
+    return WQLocalized([screen isEqualToString:@"apps"] ? @"Apps" : [screen isEqualToString:@"clean"] ? @"Cache Cleaner" : @"Backups");
+}
+
+@interface WQWindowManager : NSObject
+@property (nonatomic, weak, readonly) UITabBarController *tabs;
+@property (nonatomic, readonly) WQWindowList *list;
+- (instancetype)initWithTabs:(UITabBarController *)tabs;
+// The four tabs of the window in front, and the tab to select.
+- (NSArray<WQNavigationController *> *)firstNavigationControllers;
+- (NSUInteger)firstTab;
+- (void)tabSelected;
+- (void)stackChanged:(UINavigationController *)nav;
+- (BOOL)reopenFrom:(UIViewController *)startScreen;
+- (void)switchToWindow:(WQWindowRecord *)window;
+- (void)openWindowWithFolders:(NSArray<NSDictionary *> *)folders from:(UIViewController *)host;
+- (void)openCopyOfCurrentFrom:(UIViewController *)host;
+- (void)closeWindow:(WQWindowRecord *)window host:(UIViewController *)host done:(void (^)(void))done;
+- (NSUInteger)closeOtherWindows;
+- (BOOL)anyUnsavedEditor;
+- (UIImage *)snapshotOf:(WQWindowRecord *)window;
+- (void)snapshotCurrent;
+- (void)showSwitcher;
+@end
+
+static __weak WQWindowManager *gWQWindows;
+#ifdef WQ_SCAN_UI_TESTING
+static BOOL gWQWindowsTestingLaunch;   // the simulator fixture: a launch without the access check
+#endif
+
+@interface WQWindowCardCell : UICollectionViewCell
+@property (nonatomic, readonly) UIImageView *preview;
+@property (nonatomic, readonly) UILabel *titleLabel;
+@property (nonatomic, readonly) UILabel *pathLabel;
+@property (nonatomic, readonly) UIButton *closeButton;
+@property (nonatomic, copy) void (^onClose)(void);
+@end
+
+@implementation WQWindowCardCell
+
+- (instancetype)initWithFrame:(CGRect)frame
+{
+    if ((self = [super initWithFrame:frame])) {
+        _preview = [UIImageView new];
+        _preview.translatesAutoresizingMaskIntoConstraints = NO;
+        _preview.contentMode = UIViewContentModeScaleAspectFill;
+        _preview.clipsToBounds = YES;
+        _preview.layer.cornerRadius = 14;
+        _preview.layer.cornerCurve = kCACornerCurveContinuous;
+        _preview.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+        _titleLabel = [UILabel new];
+        _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+        _titleLabel.adjustsFontForContentSizeCategory = YES;
+        _titleLabel.textAlignment = NSTextAlignmentCenter;
+        _pathLabel = [UILabel new];
+        _pathLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _pathLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption2];
+        _pathLabel.adjustsFontForContentSizeCategory = YES;
+        _pathLabel.textColor = UIColor.secondaryLabelColor;
+        _pathLabel.textAlignment = NSTextAlignmentCenter;
+        _pathLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        _closeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        _closeButton.translatesAutoresizingMaskIntoConstraints = NO;
+        [_closeButton setImage:[UIImage systemImageNamed:@"xmark.circle.fill"
+                                       withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:24]] forState:UIControlStateNormal];
+        _closeButton.tintColor = UIColor.secondaryLabelColor;
+        _closeButton.accessibilityLabel = WQLocalizedNullable(@"Close Window");
+        [_closeButton addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
+        for (UIView *v in @[_preview, _titleLabel, _pathLabel, _closeButton]) [self.contentView addSubview:v];
+        [NSLayoutConstraint activateConstraints:@[
+            [_preview.topAnchor constraintEqualToAnchor:self.contentView.topAnchor],
+            [_preview.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor],
+            [_preview.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor],
+            [_preview.heightAnchor constraintEqualToAnchor:_preview.widthAnchor multiplier:kWQWindowCardAspect],
+            [_titleLabel.topAnchor constraintEqualToAnchor:_preview.bottomAnchor constant:6],
+            [_titleLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor],
+            [_titleLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor],
+            [_pathLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:1],
+            [_pathLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor],
+            [_pathLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor],
+            [_pathLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor],
+            [_closeButton.topAnchor constraintEqualToAnchor:_preview.topAnchor constant:4],
+            [_closeButton.trailingAnchor constraintEqualToAnchor:_preview.trailingAnchor constant:-4],
+            [_closeButton.widthAnchor constraintEqualToConstant:44],
+            [_closeButton.heightAnchor constraintEqualToConstant:44],
+        ]];
+        [_titleLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+        [_pathLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+        self.isAccessibilityElement = YES;
+        self.accessibilityTraits = UIAccessibilityTraitButton;
+    }
+    return self;
+}
+
+- (void)closeTapped { if (self.onClose) self.onClose(); }
+
+- (NSArray *)accessibilityCustomActions
+{
+    __weak typeof(self) weakSelf = self;
+    return @[[[UIAccessibilityCustomAction alloc] initWithName:WQLocalized(@"Close Window")
+                                                 actionHandler:^BOOL(UIAccessibilityCustomAction *__unused a) { [weakSelf closeTapped]; return YES; }]];
+}
+
+@end
+
+@interface WQWindowSwitcherViewController : UICollectionViewController <UICollectionViewDelegateFlowLayout>
+- (instancetype)initWithManager:(WQWindowManager *)manager;
+@end
+
+@implementation WQWindowSwitcherViewController {
+    WQWindowManager *_manager;
+    UIBarButtonItem *_moreItem;
+}
+
+- (instancetype)initWithManager:(WQWindowManager *)manager
+{
+    UICollectionViewFlowLayout *layout = [UICollectionViewFlowLayout new];
+    layout.minimumInteritemSpacing = 14;
+    layout.minimumLineSpacing = 20;
+    layout.sectionInset = UIEdgeInsetsMake(16, 16, 16, 16);
+    layout.estimatedItemSize = CGSizeZero;   // the size below, not one fitted to the symbol
+    if ((self = [super initWithCollectionViewLayout:layout])) {
+        _manager = manager;
+        self.title = WQLocalizedNullable(@"Windows");
+    }
+    return self;
+}
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.collectionView.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    [self.collectionView registerClass:WQWindowCardCell.class forCellWithReuseIdentifier:@"card"];
+    // A text size changed while the switcher is open: the labels follow by
+    // themselves, the card heights (sized from the fonts) are measured again
+    // (review of build 142, A3).
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(textSizeChanged)
+                                               name:UIContentSizeCategoryDidChangeNotification object:nil];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                                                           target:self action:@selector(done)];
+    _moreItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"] menu:[self moreMenu]];
+    self.navigationItem.leftBarButtonItem = _moreItem;
+    UIBarButtonItem *flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+    UIBarButtonItem *add = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"plus"] style:UIBarButtonItemStylePlain
+                                                           target:self action:@selector(newWindow)];
+    add.accessibilityLabel = WQLocalizedNullable(@"New Window");
+    self.toolbarItems = @[flex, add, flex];
+}
+
+- (void)viewWillAppear:(BOOL)animated
+{
+    [super viewWillAppear:animated];
+    [self.navigationController setToolbarHidden:NO animated:NO];
+}
+
+- (void)viewDidAppear:(BOOL)animated
+{
+    [super viewDidAppear:animated];
+    NSIndexPath *current = [NSIndexPath indexPathForItem:(NSInteger)_manager.list.current inSection:0];
+    if ((NSUInteger)current.item < _manager.list.windows.count)
+        [self.collectionView scrollToItemAtIndexPath:current atScrollPosition:UICollectionViewScrollPositionCenteredVertically animated:NO];
+}
+
+- (UIMenu *)moreMenu
+{
+    __weak typeof(self) weakSelf = self;
+    UIAction *closeOthers = [UIAction actionWithTitle:WQLocalizedNullable(@"Close Other Windows") image:[UIImage systemImageNamed:@"xmark.square"]
+                                           identifier:nil handler:^(UIAction *__unused a) { [weakSelf closeOthers]; }];
+    closeOthers.attributes = UIMenuElementAttributesDestructive | (_manager.list.windows.count > 1 ? 0 : UIMenuElementAttributesDisabled);
+    return [UIMenu menuWithChildren:@[closeOthers]];
+}
+
+- (void)reload
+{
+    [self.collectionView reloadData];
+    _moreItem.menu = [self moreMenu];
+}
+
+- (void)done { [self dismissViewControllerAnimated:YES completion:nil]; }
+
+- (void)newWindow
+{
+    WQWindowManager *manager = _manager;
+    if (manager.list.windows.count >= WQWindowLimit) {
+        wq_alert(self, @"Too Many Windows", WQVerbatim(WQLocalizedFormat(@"You can have up to %lu windows. Close one to open another.", (unsigned long)WQWindowLimit)));
+        return;
+    }
+    // A copy of the window in front, as Duplicate does in Safari: all its
+    // tabs, the one selected included.
+    [self dismissViewControllerAnimated:YES completion:^{ [manager openCopyOfCurrentFrom:manager.tabs]; }];
+}
+
+- (void)closeOthers
+{
+    if ([_manager closeOtherWindows]) wq_alert(self, @"Close Other Windows", @"Windows with unsaved changes stay open.");
+    [self reload];
+}
+
+- (NSInteger)collectionView:(UICollectionView *__unused)collectionView numberOfItemsInSection:(NSInteger __unused)section
+{
+    return (NSInteger)_manager.list.windows.count;
+}
+
+- (CGSize)collectionView:(UICollectionView *)collectionView layout:(UICollectionViewLayout *__unused)layout
+  sizeForItemAtIndexPath:(NSIndexPath *__unused)indexPath
+{
+    CGFloat width = collectionView.bounds.size.width - collectionView.adjustedContentInset.left - collectionView.adjustedContentInset.right - 32;
+    NSUInteger columns = width >= 700 ? 4 : width >= 480 ? 3 : 2;
+    CGFloat item = floor((width - 14 * (columns - 1)) / columns);
+    UIFont *title = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline], *path = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption2];
+    return CGSizeMake(item, ceil(item * kWQWindowCardAspect) + 7 + ceil(title.lineHeight) + ceil(path.lineHeight) + 2);
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator
+{
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    [coordinator animateAlongsideTransition:^(id __unused context) { [self.collectionViewLayout invalidateLayout]; } completion:nil];
+}
+
+- (void)textSizeChanged
+{
+    if (!self.isViewLoaded) return;
+    [self.collectionViewLayout invalidateLayout];
+}
+
+- (__kindof UICollectionViewCell *)collectionView:(UICollectionView *)collectionView cellForItemAtIndexPath:(NSIndexPath *)indexPath
+{
+    WQWindowCardCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"card" forIndexPath:indexPath];
+    WQWindowRecord *window = _manager.list.windows[(NSUInteger)indexPath.item];
+    NSDictionary *top = window.frontEntry;
+    cell.titleLabel.text = wq_window_entry_title(top);
+    cell.pathLabel.text = top[@"path"] ?: @" ";
+    UIImage *snapshot = [_manager snapshotOf:window];
+    cell.preview.image = snapshot ?: [UIImage systemImageNamed:top ? @"folder" : @"house"
+                                             withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:34]];
+    cell.preview.contentMode = snapshot ? UIViewContentModeScaleAspectFill : UIViewContentModeCenter;
+    cell.preview.tintColor = UIColor.tertiaryLabelColor;
+    BOOL current = window == _manager.list.currentWindow;
+    cell.preview.layer.borderWidth = current ? 3 : 0;
+    cell.preview.layer.borderColor = wq_theme_accent().CGColor;
+    cell.accessibilityLabel = top[@"path"] ? [NSString stringWithFormat:@"%@, %@", wq_window_entry_title(top), top[@"path"]] : wq_window_entry_title(top);
+    cell.accessibilityTraits = UIAccessibilityTraitButton | (current ? UIAccessibilityTraitSelected : 0);
+    __weak typeof(self) weakSelf = self;
+    cell.onClose = ^{ [weakSelf close:window]; };
+    return cell;
+}
+
+- (void)close:(WQWindowRecord *)window
+{
+    __weak typeof(self) weakSelf = self;
+    // The last one: what's left is a new window at Home, so the switcher
+    // has nothing to choose from and goes away.
+    BOOL last = _manager.list.windows.count == 1;
+    [_manager closeWindow:window host:self done:^{
+        typeof(self) me = weakSelf;
+        if (!me) return;
+        if (last && me.presentingViewController && !me.presentedViewController) [me dismissViewControllerAnimated:YES completion:nil];
+        else [me reload];
+    }];
+}
+
+- (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath
+{
+    [collectionView deselectItemAtIndexPath:indexPath animated:NO];
+    WQWindowRecord *window = _manager.list.windows[(NSUInteger)indexPath.item];
+    WQWindowManager *manager = _manager;
+    [self dismissViewControllerAnimated:YES completion:^{ [manager switchToWindow:window]; }];
+}
+
+- (UIContextMenuConfiguration *)collectionView:(UICollectionView *)collectionView
+    contextMenuConfigurationForItemAtIndexPath:(NSIndexPath *)indexPath point:(CGPoint __unused)point
+{
+    (void)collectionView;
+    WQWindowRecord *window = _manager.list.windows[(NSUInteger)indexPath.item];
+    __weak typeof(self) weakSelf = self;
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
+        actionProvider:^UIMenu *(NSArray<UIMenuElement *> *__unused suggested) {
+        UIAction *close = [UIAction actionWithTitle:WQLocalizedNullable(@"Close Window") image:[UIImage systemImageNamed:@"xmark"]
+                                         identifier:nil handler:^(UIAction *__unused a) { [weakSelf close:window]; }];
+        close.attributes = UIMenuElementAttributesDestructive;
+        return [UIMenu menuWithChildren:@[close]];
+    }];
+}
+
+@end
+
+@interface WQWindowsBarItem : UIBarButtonItem
+@end
+
+@implementation WQWindowsBarItem
+
+- (instancetype)initForWindows
+{
+    if ((self = [super initWithImage:nil style:UIBarButtonItemStylePlain target:nil action:nil])) {
+        self.target = self;
+        self.action = @selector(open);
+        self.accessibilityLabel = WQLocalizedNullable(@"Windows");
+        [self update];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(update) name:kWQWindowsChanged object:nil];
+    }
+    return self;
+}
+
+// The number of windows, as Safari shows its tabs.
+- (void)update
+{
+    NSUInteger count = gWQWindows.list.windows.count;
+    self.image = [UIImage systemImageNamed:count > 1 && count <= 50 ? [NSString stringWithFormat:@"%lu.square", (unsigned long)count] : @"square.on.square"];
+    self.accessibilityValue = [NSString stringWithFormat:@"%lu", (unsigned long)count];
+}
+
+- (void)open { [gWQWindows showSwitcher]; }
+
+@end
+
+@implementation WQWindowManager {
+    NSMutableDictionary<NSString *, NSArray<WQNavigationController *> *> *_live;   // a window's four tabs
+    NSMutableDictionary<NSString *, UIImage *> *_snapshots;
+    // At launch the window in front gets its folders back once the access
+    // check passed (as Reopen Last Folder did); until then its start screen
+    // alone isn't saved over them.
+    BOOL _restorePending;
+    NSUInteger _switchGeneration;   // a window built for an older tap is not shown over a newer choice
+}
+
+- (instancetype)initWithTabs:(UITabBarController *)tabs
+{
+    if ((self = [super init])) {
+        _tabs = tabs;
+        _live = [NSMutableDictionary new];
+        _snapshots = [NSMutableDictionary new];
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        // A design switch keeps every window. At launch: all of them with
+        // Restore Windows; otherwise the one in front with Reopen Last
+        // Folder, or a single new one.
+        BOOL all = wq_startup_checked || [defaults boolForKey:kWQRestoreWindowsPref];
+        BOOL reopen = all || ![defaults boolForKey:kWQReopenOffPref];
+        id saved = [defaults objectForKey:WQWindowsDefaultsKey];
+        _list = [[WQWindowList alloc] initWithSaved:reopen ? saved : nil];
+        // The first launch with windows: the last folder of the build before
+        // comes back in the first window, as Reopen Last Folder did.
+        NSDictionary *legacy = !saved && reopen ? WQWindowFolderEntry([defaults dictionaryForKey:kWQLastFolderPref]) : nil;
+        if (legacy) _list.currentWindow.folders = @[legacy];
+        if (!all) {
+            WQWindowRecord *front = _list.currentWindow;
+            for (WQWindowRecord *window in _list.windows) if (window != front) [_list closeWindow:window];
+        }
+        [self pruneCards];
+        BOOL launch = !wq_startup_checked;
+#ifdef WQ_SCAN_UI_TESTING
+        launch = launch || gWQWindowsTestingLaunch;
+#endif
+        WQWindowRecord *front = _list.currentWindow;
+        BOOL screens = front.tab != 0;
+        for (NSUInteger tab = 0; tab < WQWindowTabCount; tab++) screens = screens || [front foldersForTab:tab].count > 0;
+        _restorePending = launch && screens;
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(memoryWarning)
+                                                   name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
+        // Leaving the app: the window in front as it is now, for the next launch.
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(snapshotCurrent)
+                                                   name:UIApplicationWillResignActiveNotification object:nil];
+        [self save];
+    }
+    return self;
+}
+
+- (void)save
+{
+    [NSUserDefaults.standardUserDefaults setObject:_list.savedForm forKey:WQWindowsDefaultsKey];
+    [NSNotificationCenter.defaultCenter postNotificationName:kWQWindowsChanged object:self];
+}
+
+- (NSArray<NSArray<NSDictionary *> *> *)stacksOf:(WQWindowRecord *)window
+{
+    NSMutableArray *stacks = [NSMutableArray new];
+    for (NSUInteger tab = 0; tab < WQWindowTabCount; tab++) [stacks addObject:[window foldersForTab:tab]];
+    return stacks;
+}
+
+- (NSArray<WQNavigationController *> *)buildWindow:(WQWindowRecord *)window stacks:(NSArray<NSArray<NSDictionary *> *> *)stacks
+{
+    NSMutableArray<WQNavigationController *> *navs = [NSMutableArray new];
+    for (NSUInteger tab = 0; tab < WQWindowTabCount; tab++) {
+        UIViewController *root = wq_window_tab_root(tab);
+        WQNavigationController *nav = [[WQNavigationController alloc] initWithRootViewController:root];
+        nav.tabBarItem = wq_window_tab_item(tab);
+        NSArray<NSDictionary *> *folders = tab < stacks.count ? stacks[tab] : @[];
+        if (folders.count) {
+            NSMutableArray<UIViewController *> *stack = [NSMutableArray arrayWithObject:root];
+            for (NSDictionary *folder in folders) {
+                UIViewController *screen = wq_window_screen(folder);
+                if (screen) [stack addObject:screen];
+            }
+            nav.viewControllers = stack;
+        }
+        [navs addObject:nav];
+    }
+    _live[window.identifier] = navs;
+    return navs;
+}
+
+// A design switch builds the tabs again: the window in front comes back as
+// it was. At launch its screens wait for the access check (reopenFrom:).
+- (NSArray<WQNavigationController *> *)firstNavigationControllers
+{
+    WQWindowRecord *window = _list.currentWindow;
+    return [self buildWindow:window stacks:_restorePending ? @[] : [self stacksOf:window]];
+}
+
+- (NSUInteger)firstTab { return _restorePending ? 0 : _list.currentWindow.tab; }
+
+- (NSString *)identifierOf:(UINavigationController *)nav tab:(NSUInteger *)tab
+{
+    for (NSString *identifier in _live) {
+        NSUInteger index = [_live[identifier] indexOfObjectIdenticalTo:(WQNavigationController *)nav];
+        if (index == NSNotFound) continue;
+        if (tab) *tab = index;
+        return identifier;
+    }
+    return nil;
+}
+
+- (BOOL)isShown:(NSString *)identifier
+{
+    NSArray<WQNavigationController *> *navs = _live[identifier];
+    return navs && [_tabs.viewControllers isEqualToArray:navs];
+}
+
+// The window's record as its tabs show it now.
+- (void)recordShown:(WQWindowRecord *)window
+{
+    NSArray<WQNavigationController *> *navs = _live[window.identifier];
+    if (!navs) return;
+    for (NSUInteger tab = 0; tab < navs.count; tab++) [window setFolders:wq_window_shown(navs[tab]) forTab:tab];
+    if ([self isShown:window.identifier]) window.tab = _tabs.selectedIndex;
+}
+
+- (void)tabSelected
+{
+    WQWindowRecord *window = _list.currentWindow;
+    if (![self isShown:window.identifier] || window.tab == _tabs.selectedIndex) return;
+    window.tab = _tabs.selectedIndex;
+    [self save];
+}
+
+- (void)stackChanged:(UINavigationController *)nav
+{
+    NSUInteger tab = 0;
+    NSString *identifier = [self identifierOf:nav tab:&tab];
+    WQWindowRecord *window = identifier ? [_list windowWithIdentifier:identifier] : nil;
+    if (!window) return;
+    NSArray<NSDictionary *> *folders = wq_window_shown(nav);
+    if (_restorePending && window == _list.currentWindow) {
+        // Log, Settings or another list opened during the access check is
+        // not a folder: the saved screens still come back, or stay saved.
+        if (!folders.count) return;
+        // The user opened a folder first: the window is what it shows now.
+        _restorePending = NO;
+        [self recordShown:window];
+        [self save];
+        return;
+    }
+    if ([folders isEqualToArray:[window foldersForTab:tab]]) return;
+    [window setFolders:folders forTab:tab];
+    [self save];
+}
+
+- (BOOL)reopenFrom:(UIViewController *)startScreen
+{
+    WQWindowRecord *window = _list.currentWindow;
+    NSArray<WQNavigationController *> *navs = _live[window.identifier];
+    if (navs.firstObject != startScreen.navigationController) return NO;
+    // Windows decide what comes back; the old last folder would land in a
+    // window that was left at Home.
+    if (!_restorePending) return YES;
+    NSArray<NSArray<NSDictionary *> *> *stacks = [self stacksOf:window];
+    __weak typeof(self) weakSelf = self;
+    __weak UIViewController *weakScreen = startScreen;
+    dispatch_async(wq_window_check_queue(), ^{
+        NSMutableArray<NSArray<NSDictionary *> *> *kept = [NSMutableArray new];
+        for (NSArray<NSDictionary *> *folders in stacks) {
+            NSArray<NSDictionary *> *existing = WQWindowFoldersExisting(folders, ^BOOL(NSString *path) { return wq_window_folder_exists(path); });
+            if (existing.count < folders.count) wq_log(@"windows: %@ is gone", folders[existing.count][@"path"]);
+            [kept addObject:existing];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            WQWindowManager *strongSelf = weakSelf;
+            UIViewController *screen = weakScreen;
+            if (!strongSelf || !strongSelf->_restorePending) return;
+            strongSelf->_restorePending = NO;
+            // Somewhere else already, or something presented: the saved
+            // screens stay until this window shows another folder.
+            if (!screen || !wq_start_screen_can_present(screen) || strongSelf->_live[window.identifier] != navs) { strongSelf->_restorePending = YES; return; }
+            for (NSUInteger tab = 0; tab < navs.count && tab < kept.count; tab++) {
+                NSMutableArray<UIViewController *> *stack = [NSMutableArray arrayWithObject:navs[tab].viewControllers.firstObject];
+                for (NSDictionary *folder in kept[tab]) {
+                    UIViewController *next = wq_window_screen(folder);
+                    if (next) [stack addObject:next];
+                }
+                if (stack.count > 1) [navs[tab] setViewControllers:stack animated:tab == 0 && window.tab == 0];
+            }
+            if ([strongSelf isShown:window.identifier]) strongSelf.tabs.selectedIndex = window.tab;
+            [strongSelf recordShown:window];
+            [strongSelf save];
+        });
+    });
+    return YES;
+}
+
+- (UIImage *)snapshotOf:(WQWindowRecord *)window
+{
+    NSString *identifier = window.identifier;
+    UIImage *image = _snapshots[identifier];
+    if (image || !identifier) return image;
+    NSString *path = wq_window_card_path(identifier);
+    image = path ? [UIImage imageWithContentsOfFile:path] : nil;   // about 30 KB
+    if (image) _snapshots[identifier] = image;
+    return image;
+}
+
+- (void)storeCard:(UIImage *)image for:(NSString *)identifier
+{
+    NSString *path = wq_window_card_path(identifier);
+    if (!image || !path) return;
+    _snapshots[identifier] = image;
+    dispatch_async(wq_window_cards_queue(), ^{
+        NSData *data = UIImageJPEGRepresentation(image, 0.7);
+        if (!data) return;
+        [NSFileManager.defaultManager createDirectoryAtPath:wq_window_cards_folder() withIntermediateDirectories:YES attributes:nil error:NULL];
+        [data writeToFile:path options:NSDataWritingAtomic error:NULL];
+    });
+}
+
+- (void)removeCard:(NSString *)identifier
+{
+    [_snapshots removeObjectForKey:identifier];
+    NSString *path = wq_window_card_path(identifier);
+    if (path) dispatch_async(wq_window_cards_queue(), ^{ [NSFileManager.defaultManager removeItemAtPath:path error:NULL]; });
+}
+
+// Pictures of windows that are gone.
+- (void)pruneCards
+{
+    NSMutableSet<NSString *> *names = [NSMutableSet new];
+    for (WQWindowRecord *window in _list.windows) [names addObject:[window.identifier stringByAppendingPathExtension:@"jpg"]];
+    dispatch_async(wq_window_cards_queue(), ^{
+        NSString *folder = wq_window_cards_folder();
+        for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:folder error:NULL])
+            if (![names containsObject:name]) [NSFileManager.defaultManager removeItemAtPath:[folder stringByAppendingPathComponent:name] error:NULL];
+    });
+}
+
+// What the window in front looks like, for its card.
+- (void)snapshotCurrent
+{
+    WQWindowRecord *window = _list.currentWindow;
+    UITabBarController *tabs = _tabs;
+    UIViewController *shown = tabs.selectedViewController;
+    if (![self isShown:window.identifier] || !shown.view.window) return;
+    UIView *view = tabs.view;
+    if (view.bounds.size.width < 1 || view.bounds.size.height < 1) return;
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
+    // A card is small: at most about 400 pixels wide keeps 12 of them at a
+    // few MB, on a 13" iPad too (full width there was 5 MB each).
+    format.scale = MIN(1.0, 400.0 / MAX(view.bounds.size.width, 1.0));
+    // Only the top, in the card's shape: the bars, title and first rows.
+    CGRect top = CGRectMake(0, 0, view.bounds.size.width, MIN(view.bounds.size.height, view.bounds.size.width * kWQWindowCardAspect));
+    UIImage *image = [[[UIGraphicsImageRenderer alloc] initWithBounds:top format:format]
+                      imageWithActions:^(UIGraphicsImageRendererContext *__unused ctx) {
+        [view drawViewHierarchyInRect:view.bounds afterScreenUpdates:NO];
+    }];
+    [self storeCard:image for:window.identifier];
+}
+
+- (void)show:(NSArray<WQNavigationController *> *)navs window:(WQWindowRecord *)window
+{
+    UITabBarController *tabs = _tabs;
+    if (!tabs || ![_list windowWithIdentifier:window.identifier]) return;
+    if (![tabs.viewControllers isEqualToArray:navs]) [tabs setViewControllers:navs animated:NO];
+    tabs.selectedIndex = window.tab;
+    [_list selectWindow:window];
+    [self trim];
+    [self save];
+}
+
+- (void)switchToWindow:(WQWindowRecord *)window
+{
+    if (![_list windowWithIdentifier:window.identifier]) return;
+    _switchGeneration++;
+    if ([self isShown:window.identifier]) return;
+    if (window != _list.currentWindow) [self snapshotCurrent];
+    NSArray<WQNavigationController *> *navs = _live[window.identifier];
+    if (navs) { [self show:navs window:window]; return; }
+    // Built again from its screens, each tab up to a folder that is gone.
+    NSArray<NSArray<NSDictionary *> *> *stacks = [self stacksOf:window];
+    __weak typeof(self) weakSelf = self;
+    NSUInteger generation = _switchGeneration;
+    dispatch_async(wq_window_check_queue(), ^{
+        NSMutableArray<NSArray<NSDictionary *> *> *kept = [NSMutableArray new];
+        for (NSArray<NSDictionary *> *folders in stacks)
+            [kept addObject:WQWindowFoldersExisting(folders, ^BOOL(NSString *path) { return wq_window_folder_exists(path); })];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            WQWindowManager *strongSelf = weakSelf;
+            if (!strongSelf || generation != strongSelf->_switchGeneration || ![strongSelf.list windowWithIdentifier:window.identifier]) return;
+            NSArray<WQNavigationController *> *built = strongSelf->_live[window.identifier] ?: [strongSelf buildWindow:window stacks:kept];
+            [strongSelf show:built window:window];
+        });
+    });
+}
+
+- (BOOL)atLimitFrom:(UIViewController *)host
+{
+    if (_list.windows.count < WQWindowLimit) return NO;
+    wq_alert(host, @"Too Many Windows", WQVerbatim(WQLocalizedFormat(@"You can have up to %lu windows. Close one to open another.", (unsigned long)WQWindowLimit)));
+    return YES;
+}
+
+// A folder in a new window: on its Home tab.
+- (void)openWindowWithFolders:(NSArray<NSDictionary *> *)folders from:(UIViewController *)host
+{
+    if ([self atLimitFrom:host]) return;
+    [self snapshotCurrent];
+    _switchGeneration++;
+    WQWindowRecord *window = [_list addWindowWithFolders:folders];
+    if (!window) return;
+    [self show:[self buildWindow:window stacks:[self stacksOf:window]] window:window];
+}
+
+- (void)openCopyOfCurrentFrom:(UIViewController *)host
+{
+    if ([self atLimitFrom:host]) return;
+    [self snapshotCurrent];
+    _switchGeneration++;
+    WQWindowRecord *source = _list.currentWindow;
+    if (!_restorePending) [self recordShown:source];   // until then its saved screens are what it has
+    WQWindowRecord *window = [_list addWindowCopying:source];
+    if (!window) return;
+    // The copy looks like it until it is left.
+    [self storeCard:[self snapshotOf:source] for:window.identifier];
+    [self show:[self buildWindow:window stacks:[self stacksOf:window]] window:window];
+}
+
+- (void)forget:(WQWindowRecord *)window
+{
+    [_live removeObjectForKey:window.identifier];
+    [self removeCard:window.identifier];
+}
+
+- (void)closeWindow:(WQWindowRecord *)window host:(UIViewController *)host done:(void (^)(void))done
+{
+    WQNavigationController *nav = nil;   // the tab with unsaved changes
+    for (WQNavigationController *tab in _live[window.identifier])
+        if ([tab wq_editorToAskBeforeHomeSkipping:nil]) { nav = tab; break; }
+    __weak typeof(self) weakSelf = self;
+    void (^close)(void) = ^{
+        WQWindowManager *strongSelf = weakSelf;
+        if (!strongSelf || ![strongSelf.list windowWithIdentifier:window.identifier]) return;
+        BOOL shown = [strongSelf isShown:window.identifier];
+        WQWindowRecord *next = [strongSelf.list closeWindow:window];
+        [strongSelf forget:window];
+        if (shown) [strongSelf switchToWindow:next];
+        [strongSelf save];
+        if (done) done();
+    };
+    if (nav) {
+        // Unsaved changes: that window and tab come forward and ask, as Home does.
+        [host dismissViewControllerAnimated:YES completion:^{
+            WQWindowManager *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf switchToWindow:window];
+            if ([strongSelf isShown:window.identifier]) strongSelf.tabs.selectedViewController = nav;
+            [nav wq_confirmClosingThen:close];
+        }];
+        return;
+    }
+    close();
+}
+
+// Windows that are not on screen belong to no tab: whoever asks the tabs for
+// unsaved changes has to ask here as well.
+- (BOOL)anyUnsavedEditor
+{
+    for (NSArray<WQNavigationController *> *navs in _live.objectEnumerator)
+        if (wq_window_navs_unsaved(navs)) return YES;
+    return NO;
+}
+
+- (NSUInteger)closeOtherWindows
+{
+    NSUInteger kept = 0;
+    WQWindowRecord *front = _list.currentWindow;
+    for (WQWindowRecord *window in _list.windows) {
+        if (window == front) continue;
+        if (wq_window_navs_unsaved(_live[window.identifier])) { kept++; continue; }
+        [_list closeWindow:window];
+        [self forget:window];
+    }
+    [self save];
+    return kept;
+}
+
+// Screens are kept for the windows used last; the others keep their
+// folders and card and are built again when shown. Unsaved changes keep
+// their window as it is.
+- (void)trim
+{
+    NSArray<WQWindowRecord *> *recent = _list.recentlyUsed;
+    NSMutableSet<NSString *> *keep = [NSMutableSet new];
+    for (NSUInteger i = 0; i < recent.count && i < kWQWindowsKeptLive; i++) [keep addObject:recent[i].identifier];
+    for (NSString *identifier in _live.allKeys) {
+        if ([keep containsObject:identifier] && [_list windowWithIdentifier:identifier]) continue;
+        if ([_list windowWithIdentifier:identifier] && wq_window_navs_unsaved(_live[identifier])) continue;
+        [_live removeObjectForKey:identifier];
+    }
+    for (NSString *identifier in _snapshots.allKeys)
+        if (![_list windowWithIdentifier:identifier]) [_snapshots removeObjectForKey:identifier];
+}
+
+- (void)memoryWarning
+{
+    WQWindowRecord *front = _list.currentWindow;
+    for (NSString *identifier in _live.allKeys) {
+        if ([identifier isEqualToString:front.identifier] || wq_window_navs_unsaved(_live[identifier])) continue;
+        [_live removeObjectForKey:identifier];
+    }
+    for (NSString *identifier in _snapshots.allKeys)
+        if (![identifier isEqualToString:front.identifier]) [_snapshots removeObjectForKey:identifier];
+}
+
+- (void)showSwitcher
+{
+    UITabBarController *tabs = _tabs;
+    if (!tabs || tabs.presentedViewController) return;
+    [self snapshotCurrent];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[[WQWindowSwitcherViewController alloc] initWithManager:self]];
+    nav.navigationBar.tintColor = wq_theme_accent();
+    nav.toolbar.tintColor = wq_theme_accent();
+    [tabs presentViewController:nav animated:YES completion:nil];
+}
+
+@end
+
+static void wq_windows_stack_changed(UINavigationController *nav) { [gWQWindows stackChanged:nav]; }
+static UIBarButtonItem *wq_windows_bar_item(void) { return [[WQWindowsBarItem alloc] initForWindows]; }
+static BOOL wq_windows_reopen(UIViewController *startScreen) { return [gWQWindows reopenFrom:startScreen]; }
+
+BOOL wq_windows_available(void) { return gWQWindows.tabs != nil; }
+
+void wq_open_in_new_window(UIViewController *from, NSString *path, NSString *title, BOOL readOnly)
+{
+    WQWindowManager *manager = gWQWindows;
+    NSMutableDictionary *saved = [@{ @"path": path ?: @"", @"title": title ?: @"", @"readOnly": @(readOnly) } mutableCopy];
+    NSString *key = path && title ? wq_builtin_title_key(path, title) : nil;
+    if (key) saved[@"titleKey"] = key;
+    NSDictionary *folder = WQWindowFolderEntry(saved);
+    if (!manager || !folder) return;
+    // A sheet over the tabs (Settings, an app's info) goes away first.
+    UITabBarController *tabs = manager.tabs;
+    if (tabs.presentedViewController) {
+        [tabs dismissViewControllerAnimated:YES completion:^{ [manager openWindowWithFolders:@[folder] from:tabs]; }];
+        return;
+    }
+    [manager openWindowWithFolders:@[folder] from:from];
+}
+
 #pragma mark - WQ Prism tabs
 
 @interface WQPrismTabController : UITabBarController <UITabBarControllerDelegate>
 @end
 
-@implementation WQPrismTabController
+@implementation WQPrismTabController {
+    WQWindowManager *_windows;
+}
 
 - (void)viewDidLoad
 {
     [super viewDidLoad];
-    WQPrismHomeViewController *home = [WQPrismHomeViewController new];
-    WQAppsViewController *apps = [WQAppsViewController new];
-    WQCacheCleanerViewController *clean = [WQCacheCleanerViewController new];
-    WQPrismVaultViewController *vault = [WQPrismVaultViewController new];
-
-    WQNavigationController *homeNav = [[WQNavigationController alloc] initWithRootViewController:home];
-    WQNavigationController *appsNav = [[WQNavigationController alloc] initWithRootViewController:apps];
-    WQNavigationController *cleanNav = [[WQNavigationController alloc] initWithRootViewController:clean];
-    WQNavigationController *vaultNav = [[WQNavigationController alloc] initWithRootViewController:vault];
-
-    homeNav.tabBarItem = [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Home")
-        image:[UIImage systemImageNamed:@"house.fill"] tag:0];
-    appsNav.tabBarItem = [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Apps")
-        image:[UIImage systemImageNamed:@"square.grid.3x3.fill"] tag:1];
-    cleanNav.tabBarItem = [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Clean")
-        image:[UIImage systemImageNamed:@"sparkles"] tag:2];
-    vaultNav.tabBarItem = [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Backups")
-        image:[UIImage systemImageNamed:@"clock.arrow.circlepath"] tag:3];
-
-    self.viewControllers = @[homeNav, appsNav, cleanNav, vaultNav];
-    self.selectedIndex = 0;
+    _windows = [[WQWindowManager alloc] initWithTabs:self];
+    gWQWindows = _windows;
+    // The window in front, with its own four tabs (#121).
+    self.viewControllers = [_windows firstNavigationControllers];
+    self.selectedIndex = [_windows firstTab];
     self.delegate = self;
     self.tabBar.tintColor = wq_theme_accent();
+    // One bar on every tab. Home is a plain scroll view, so UIKit kept its
+    // bar in the see-through "end of the content" look while the list tabs
+    // showed it blurred; now it is blurred everywhere, also at the end.
+    UITabBarAppearance *bar = [UITabBarAppearance new];
+    [bar configureWithDefaultBackground];
+    self.tabBar.standardAppearance = bar;
+    self.tabBar.scrollEdgeAppearance = bar;
     __weak typeof(self) weakSelf = self;
     [NSNotificationCenter.defaultCenter addObserverForName:WQThemeChangedNotification object:nil queue:NSOperationQueue.mainQueue
                                                 usingBlock:^(NSNotification *__unused n) { weakSelf.tabBar.tintColor = wq_theme_accent(); }];
@@ -7167,8 +11420,53 @@ static NSString *const kWQTroubleshootingFooter =
 {
     if (viewController != tabBarController.selectedViewController) return YES;
     if (![viewController isKindOfClass:WQNavigationController.class]) return YES;
+    WQNavigationController *nav = (WQNavigationController *)viewController;
+    // Already at the tab's start screen: a second tap scrolls it to the top,
+    // as in Apple's apps (the first tap went back to it).
+    if (nav.viewControllers.count == 1) {
+        [self wq_scrollToTop:nav.viewControllers.firstObject];
+        return NO;
+    }
     // It asked: the pop waits for the answer.
-    return ![(WQNavigationController *)viewController wq_confirmLeavingEditorForHome];
+    return ![nav wq_confirmLeavingEditorForHome];
+}
+
+- (void)tabBarController:(UITabBarController *)tabBarController didSelectViewController:(UIViewController *)viewController
+{
+    (void)tabBarController; (void)viewController;
+    [_windows tabSelected];
+}
+
+// Selected in code (Tools on Home, a Shortcut): the window keeps that tab too.
+- (void)setSelectedIndex:(NSUInteger)selectedIndex
+{
+    [super setSelectedIndex:selectedIndex];
+    [_windows tabSelected];
+}
+
+- (void)setSelectedViewController:(UIViewController *)selectedViewController
+{
+    [super setSelectedViewController:selectedViewController];
+    [_windows tabSelected];
+}
+
+// The start screen's main scroll view (the view itself, or the first one
+// inside it, breadth first) back to its top, below the bars and the large title.
+- (void)wq_scrollToTop:(UIViewController *)screen
+{
+    if (!screen.isViewLoaded) return;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:screen.view];
+    UIScrollView *scroll = nil;
+    while (queue.count && !scroll) {
+        UIView *view = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        if ([view isKindOfClass:UIScrollView.class] && !view.hidden && ((UIScrollView *)view).scrollEnabled) scroll = (UIScrollView *)view;
+        else [queue addObjectsFromArray:view.subviews];
+    }
+    if (!scroll) return;
+    CGPoint top = CGPointMake(scroll.contentOffset.x, -scroll.adjustedContentInset.top);
+    if (scroll.contentOffset.y <= top.y + 0.5) return;
+    [scroll setContentOffset:top animated:YES];
 }
 
 - (void)viewDidAppear:(BOOL)animated
@@ -7181,6 +11479,19 @@ static NSString *const kWQTroubleshootingFooter =
 }
 
 @end
+
+#ifdef WQ_SCAN_UI_TESTING
+// The windows test (tests/WQScanUITests.m): the real tabs, with the access
+// check counted as done; atLaunch makes the window in front wait for the
+// start screen's reopen, as at a real launch.
+UITabBarController *wq_windows_testing_tabs(BOOL atLaunch);
+UITabBarController *wq_windows_testing_tabs(BOOL atLaunch)
+{
+    wq_startup_checked = YES;
+    gWQWindowsTestingLaunch = atLaunch;
+    return [WQPrismTabController new];
+}
+#endif
 
 #pragma mark - Classic start screen
 
@@ -7221,20 +11532,7 @@ static NSString *const kWQTroubleshootingFooter =
 
 - (void)rebuildLocations
 {
-    {
-        _locations = @[
-            @[@"App Data", @"/private/var/mobile/Containers/Data/Application", @"square.grid.2x2"],
-            @[@"App Groups", @"/private/var/mobile/Containers/Shared/AppGroup", @"square.stack.3d.up"],
-            @[@"Extension Data", @"/private/var/mobile/Containers/Data/PluginKitPlugin", @"puzzlepiece.extension"],
-            @[@"Internal Daemons", @"/private/var/mobile/Containers/Data/InternalDaemon", @"gearshape.2"],
-        ];
-        // Bundle containers open on some iOS versions only (found by the
-        // startup check); System Data on iOS 27.
-        if (wq_app_bundles_reachable())
-            _locations = [_locations arrayByAddingObject:@[@"App Bundles", @"/private/var/containers/Bundle/Application", @"app.badge"]];
-        if (wq_system_areas_reachable())
-            _locations = [_locations arrayByAddingObject:@[@"System Data", @"/private/var/containers/Data/System", @"cpu"]];
-    }
+    _locations = wq_container_locations();
 }
 
 // NVD Files 1.1: plum header banner with the green pig logo, so the home
@@ -7279,7 +11577,7 @@ static NSString *const kWQTroubleshootingFooter =
         NSString *recovery = wq_recover_interrupted_restore();
         if (recovery) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                wq_alert(self, @"Restore recovery", recovery);
+                wq_alert_kept(self, @"Restore recovery", recovery);
             });
         }
         (void)wq_app_group();   // resolves (and logs) the group off the main thread
@@ -7364,7 +11662,7 @@ static NSString *const kWQTroubleshootingFooter =
     [self presentPendingHealthFailure];
 }
 
-// Reopens the folder that was in front when WQ Files was last used, but only
+// Reopens the folder that was in front when NVD Files was last used, but only
 // after the startup check passed and while the start screen is still idle
 // (if the user already went somewhere, they're not interrupted).
 - (void)reopenLastFolder
@@ -7432,10 +11730,34 @@ static NSString *const kWQTroubleshootingFooter =
     UIView *footer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 40)];
     UILabel *by = [UILabel new];
     NSDictionary *info = NSBundle.mainBundle.infoDictionary;
-    by.text = [NSString stringWithFormat:@"NVD Files %@ by NVD",
-               info[@"CFBundleShortVersionString"] ?: @"?"];
+    by.text = WQLocalizedFormat(@"NVD Files %@ (%@) by kolbicz",
+               info[@"CFBundleShortVersionString"] ?: @"?", wq_app_build_tag());
     by.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     by.textColor = UIColor.secondaryLabelColor;
+
+    UIButton *(^link)(NSString *, NSString *, NSString *) = ^UIButton *(NSString *title, NSString *symbol, NSString *url) {
+        UIButtonConfiguration *cfg = [UIButtonConfiguration tintedButtonConfiguration];
+        cfg.title = title;
+        cfg.image = [UIImage systemImageNamed:symbol];
+        cfg.imagePadding = 6;
+        cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        cfg.buttonSize = UIButtonConfigurationSizeSmall;
+        return [UIButton buttonWithConfiguration:cfg primaryAction:[UIAction actionWithHandler:^(UIAction *__unused a) {
+            [UIApplication.sharedApplication openURL:[NSURL URLWithString:url] options:@{} completionHandler:nil];
+        }]];
+    };
+    UIStackView *links = [[UIStackView alloc] initWithArrangedSubviews:@[
+        link(@"GitHub", @"chevron.left.forwardslash.chevron.right", @"https://github.com/kolbicz"),
+        link(@"@_kolbicz", @"at", @"https://x.com/_kolbicz"),
+    ]];
+    links.spacing = 12;
+
+    UIButtonConfiguration *creditCfg = [UIButtonConfiguration plainButtonConfiguration];
+    creditCfg.attributedTitle = [[NSAttributedString alloc] initWithString:wq_credit_line()
+        attributes:@{NSFontAttributeName: [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote]}];
+    creditCfg.titleAlignment = UIButtonConfigurationTitleAlignmentCenter;
+    creditCfg.buttonSize = UIButtonConfigurationSizeSmall;
+    UIButton *credit = wq_credit_button(creditCfg);
 
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[by]];
     stack.axis = UILayoutConstraintAxisVertical;
@@ -7455,9 +11777,9 @@ static NSString *const kWQTroubleshootingFooter =
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
     // System Groups is the extra last row, on iOS 27 only.
-    if (section == 3) return 1;
-    if (section == 2) return 11;   // row 6: Sharing Password, row 7: Show Folder Sizes, row 8: App Store Icons, rows 9 and 10: Shortcuts read and change (NVD: Check for Updates removed)
-    return section == 0 ? (NSInteger)_locations.count + (wq_system_areas_reachable() ? 1 : 0) : 11;   // row 10: Release Notes
+    if (section == 3) return wq_worse_query_supported_os() ? 3 : 2;   // Access Route, hotd0g Local Setup, Reset Access Cache (worse_query only)
+    if (section == 2) return 12;   // row 7: Sharing Password, row 8: Show Folder Sizes, row 9: App Store Icons, rows 10 and 11: Shortcuts read and change
+    return section == 0 ? (NSInteger)_locations.count + (wq_system_areas_offered() ? 1 : 0) : 11;   // row 10: Release Notes
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
@@ -7468,9 +11790,9 @@ static NSString *const kWQTroubleshootingFooter =
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
-    if (section == 3) return WQLocalized(kWQTroubleshootingFooter);
-    if (section == 0 && !wq_system_areas_reachable())
-        return WQLocalized(@"On iOS 26, System Data and System Groups can't be reached (the technique covers them on iOS 27 only), and Internal Daemons need a scan of every file id: the first one can take most of an hour on a well-used device, later ones only check new files.");
+    if (section == 3) return wq_troubleshooting_footer();
+    if (section == 0 && wq_unreachable_areas_note())
+        return wq_unreachable_areas_note();
     if (section == 2)
         return [NSString stringWithFormat:@"%@\n\n%@",
                 WQLocalized(@"Allow Deleting: when off, nothing can be deleted: no Delete or swipe to delete in folders and backups, no Clear Data in Apps and no cleaning in the Cache Cleaner. Saving, moving and restoring still work.\n\nShow Item Counts: shows how many items each folder holds. Every subfolder has to be listed for this, which slows down folders with many subfolders, especially in other apps' data."),
@@ -7490,6 +11812,14 @@ static NSString *const kWQTroubleshootingFooter =
     UIListContentConfiguration *c = cell.defaultContentConfiguration;
     cell.accessoryView = nil;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    if (indexPath.section == 3 && indexPath.row == 0) {
+        wq_configure_access_route_row(cell);
+        return cell;
+    }
+    if (indexPath.section == 3 && indexPath.row == 1) {
+        wq_configure_hotdog_carrier_row(cell);
+        return cell;
+    }
     if (indexPath.section == 3) {
         c.text = WQLocalized(@"Reset Access Cache");
         c.image = [UIImage systemImageNamed:@"arrow.counterclockwise.circle"];
@@ -7548,13 +11878,18 @@ static NSString *const kWQTroubleshootingFooter =
                   : row == 5 ? wq_prism_enabled()
                   : row == 7 ? wq_show_folder_sizes()
                   : wq_deleting_allowed();
+        __weak typeof(self) weakSelf = self;   // the switch lives in a cell this controller owns
         [toggle addAction:[UIAction actionWithHandler:^(UIAction *action) {
             BOOL on = ((UISwitch *)action.sender).isOn;
             if (row == 1) [defaults setBool:on forKey:kWQShowItemCountsPref];
             else if (row == 7) [defaults setBool:on forKey:kWQShowFolderSizesPref];
             else if (row == 2) wq_set_keep_before_restore(on);
             else if (row == 4) { [defaults setBool:!on forKey:kWQReopenOffPref]; if (!on) [defaults removeObjectForKey:kWQLastFolderPref]; }
-            else if (row == 5) { wq_set_prism_enabled(on); wq_apply_design(); }
+            else if (row == 5) [defaults setBool:!on forKey:kWQUpdateCheckOffPref];
+            else if (row == 6) {
+                if (!wq_design_switch_allowed(weakSelf, (UISwitch *)action.sender)) return;
+                wq_set_prism_enabled(on); wq_apply_design();
+            }
             else wq_set_deleting_allowed(on);
         }] forControlEvents:UIControlEventValueChanged];
         cell.contentConfiguration = c;
@@ -7598,7 +11933,20 @@ static NSString *const kWQTroubleshootingFooter =
         wq_edit_sharing_password(self, ^{ [table reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone]; });
         return;
     }
-    if (indexPath.section == 3) { wq_confirm_reset_access_cache(self, nil); return; }
+    if (indexPath.section == 3) {
+        __weak typeof(self) weakSelf = self;
+        if (indexPath.row == 0) {
+            if (!wq_access_route_choosable()) return;   // only hotd0g here: nothing to choose
+            wq_choose_access_route(self, [tableView cellForRowAtIndexPath:indexPath],
+                                   ^{ [weakSelf.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone]; });
+        } else if (indexPath.row == 1) {
+            wq_setup_hotdog_carrier(self, [tableView cellForRowAtIndexPath:indexPath],
+                                    ^{ [weakSelf.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone]; });
+        } else {
+            wq_confirm_reset_access_cache(self, nil);
+        }
+        return;
+    }
     if (indexPath.section == 2) return;
     UIViewController *next = nil;
     if (indexPath.section == 0) {
@@ -7643,38 +11991,10 @@ static NSString *const kWQTroubleshootingFooter =
 
 - (void)goToPath
 {
-    UIAlertController *alert = wq_alert_controller(@"Go to Path", @"A folder or file path", UIAlertControllerStyleAlert);
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *f) {
-        wq_go_to_path_prefill(f);
-        f.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        f.autocorrectionType = UITextAutocorrectionTypeNo;
-        f.clearButtonMode = UITextFieldViewModeAlways;
-    }];
-    [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
-    [alert addAction:wq_alert_action(@"Open", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
-        NSString *path = alert.textFields.firstObject.text.stringByStandardizingPath;
-        if (![path hasPrefix:@"/"]) return;
-        [NSUserDefaults.standardUserDefaults setObject:path forKey:kWQLastGoToPathPref];
-        dispatch_async(wq_io(), ^{
-            struct stat st;
-            BOOL exists = wq_stat(path, &st);
-            BOOL isDir = exists && S_ISDIR(st.st_mode);
-            if (exists && S_ISLNK(st.st_mode)) {
-                struct stat target;
-                isDir = stat(path.fileSystemRepresentation, &target) == 0 && S_ISDIR(target.st_mode);
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!exists) {
-                    wq_alert(self, @"Not found", path);
-                    return;
-                }
-                if (!isDir) { wq_open_file(self.navigationController, path, NO, WQOpenAuto); return; }
-                [self.navigationController pushViewController:[[WQDirViewController alloc] initWithPath:path title:nil]
-                                                     animated:YES];
-            });
-        });
-    })];
-    [self presentViewController:alert animated:YES completion:nil];
+    __weak typeof(self) weakSelf = self;
+    wq_present_go_to_path(self, ^(NSString *path) {
+        [weakSelf.navigationController pushViewController:[[WQDirViewController alloc] initWithPath:path title:nil] animated:YES];
+    });
 }
 
 @end
@@ -7706,6 +12026,31 @@ static NSString *const kWQTroubleshootingFooter =
     self.tableView.tableHeaderView = wq_device_header(self.view.bounds.size.width);
 }
 
+- (void)viewDidAppear:(BOOL)animated
+{
+    [super viewDidAppear:animated];
+    [self offerHotdogSetupIfNeeded];
+}
+
+// Where hotd0g is the only route and failed for want of a carrier, the fix
+// is one folder pick: ask for it here instead of leaving the user to find
+// hotd0g Local Setup (#107). Once per launch; Cancel leaves the button.
+- (void)offerHotdogSetupIfNeeded
+{
+    static BOOL offered;
+    if (offered || _running || self.presentedViewController || !self.view.window) return;
+    if (wq_worse_query_available() || wq_hotdog_has_carrier() || wq_hotdog_plain_bookmark_available()) return;
+    if (wq_hotdog_identity_problem() || wq_hotdog_service_refused()) return;
+    BOOL foldersFailed = NO;
+    for (WQHealthCheck *c in _checks)
+        if ([c.key isEqualToString:@"Other apps' folders"] && c.state == WQHealthFailed) foldersFailed = YES;
+    if (!foldersFailed) return;
+    offered = YES;
+    wq_log(@"health: no hotd0g carrier; offering Local Setup");
+    __weak typeof(self) weakSelf = self;
+    wq_setup_hotdog_carrier(self, nil, ^{ [weakSelf retry]; });
+}
+
 - (void)retry
 {
     if (_running) return;
@@ -7731,21 +12076,23 @@ static NSString *const kWQTroubleshootingFooter =
     });
 }
 
-// The buttons under the checks: 0 Try Again, 1 Log,
-// 3 Reset Access Cache (when no folder opens), 2 Continue Anyway.
-// NVD 2.1: the Signing Help button (it opened the WQFiles GitHub
-// signing docs) is removed; Reset Access Cache renumbered 4 -> 3.
-// (0.9.15: Reset Access Cache is also hidden where Apple patched
-// worse_query — the wq_technique_patched() guard stays.)
+// The buttons under the checks: 0 Try Again, 1 Log, 3 Signing Help (when
+// the App Group is missing), 4 Reset Access Cache (when no folder opens),
+// 5 hotd0g Local Setup (where worse_query does not exist), 2 Continue Anyway.
 - (NSArray<NSNumber *> *)actions
 {
     BOOL noGroup = _checks.count && _checks[0].state == WQHealthFailed;
     BOOL noAccess = NO;
     for (WQHealthCheck *c in _checks)
         if ([c.key isEqualToString:@"Sandbox access"] && c.state == WQHealthFailed) noAccess = YES;
-    if (noGroup) return @[@0, @1, @2];
-    // Resetting the access cache can't help where Apple patched worse_query.
-    return noAccess && !wq_technique_patched() ? @[@0, @3, @1, @2] : @[@0, @1, @2];
+    if (noGroup) return @[@0, @1, @3, @2];
+    BOOL needsHotdog = !wq_worse_query_available();
+    NSMutableArray<NSNumber *> *actions = [@[@0] mutableCopy];
+    if (needsHotdog) [actions addObject:@5];
+    // Resetting the access cache can't help where worse_query does not run.
+    else if (noAccess && !wq_technique_patched()) [actions addObject:@4];
+    [actions addObjectsFromArray:@[@1, @2]];
+    return actions;
 }
 
 - (void)resetAccessCache
@@ -7800,7 +12147,7 @@ static NSString *const kWQTroubleshootingFooter =
         c.image = [UIImage systemImageNamed:symbols[(NSUInteger)check.state]];
         c.imageProperties.tintColor = colors[(NSUInteger)check.state];
     } else {
-        NSArray *titles = @[@"Try Again", @"Log", @"Continue Anyway", @"Reset Access Cache"];
+        NSArray *titles = @[@"Try Again", @"Log", @"Continue Anyway", @"Signing Help", @"Reset Access Cache", @"hotd0g Local Setup"];
         NSUInteger action = self.actions[(NSUInteger)indexPath.row].unsignedIntegerValue;
         c = [UIListContentConfiguration cellConfiguration];
         c.text = WQLocalized(titles[action]);
@@ -7825,6 +12172,11 @@ static NSString *const kWQTroubleshootingFooter =
         case 3:
             [self resetAccessCache];
             break;
+        case 5: {
+            __weak typeof(self) weakSelf = self;
+            wq_setup_hotdog_carrier(self, nil, ^{ [weakSelf retry]; });
+            break;
+        }
         default: {
             UIAlertController *alert = wq_alert_controller(@"Continue Anyway?",
                 @"Lists may be empty or wrong. Don't restore, clean or delete anything based on them.", UIAlertControllerStyleAlert);
@@ -7842,13 +12194,11 @@ static NSString *const kWQTroubleshootingFooter =
 
 #pragma mark - App
 
-// iOS older than 26 (issue #58): the sandbox escape WQ Files is built on
-// (worse_query) doesn't exist there, so every folder is refused after a long
-// scan. Sideloading can install the app anyway, ignoring MinimumOSVersion;
-// this screen replaces the whole app and nothing is scanned or opened.
+// Sideloading tools can ignore MinimumOSVersion. Keep versions below the
+// deployment minimum out of the scanning and file-access code entirely.
 static BOOL wq_ios_supported(void)
 {
-    return NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26;
+    return NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 15;
 }
 
 @interface WQUnsupportedViewController : UIViewController
@@ -7878,7 +12228,9 @@ static BOOL wq_ios_supported(void)
     title.numberOfLines = 0;
 
     UILabel *body = [UILabel new];
-    body.text = WQLocalized(@"NVD Files needs iOS 26 or 27. The technique it uses only exists there, so on this version every folder stays closed.\n\nOn iOS 17 and 18, Cyanide can browse these folders.");
+    // This screen is reachable only when a sideloader ignores MinimumOSVersion.
+    // Keep the rare legacy fallback accurate without reusing the obsolete 26/27 text.
+    body.text = WQLocalized(@"NVD Files requires iOS 15 or later.");
     body.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     body.adjustsFontForContentSizeCategory = YES;
     body.textColor = UIColor.secondaryLabelColor;
@@ -7899,7 +12251,7 @@ static BOOL wq_ios_supported(void)
         [stack.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-8],
         [stack.centerYAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.centerYAnchor],
     ]];
-    wq_log(@"iOS %@ is not supported (NVD Files needs iOS 26 or 27); nothing is scanned", version);
+    wq_log(@"iOS %@ is below the iOS 16 deployment minimum; nothing is scanned", version);
 }
 
 @end
@@ -7956,7 +12308,7 @@ static BOOL wq_crashed_last_run_take(void);
     self.window.tintColor = accent ? wq_theme_accent() : [UIColor colorWithRed:121.0/255.0 green:26.0/255.0 blue:60.0/255.0 alpha:1.0];  // NVD 2.1: Default theme keeps the plum tint
 }
 
-// A .wqtheme or inspector .zip opened with WQ Files (share sheet, Files app).
+// A .wqtheme or inspector .zip opened with NVD Files (share sheet, Files app).
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts
 {
     for (UIOpenURLContext *context in contexts) {
@@ -7971,6 +12323,39 @@ static BOOL wq_crashed_last_run_take(void);
 }
 
 @end
+
+static BOOL wq_controller_has_unsaved(UIViewController *vc)
+{
+    if (!vc) return NO;
+    if ([vc conformsToProtocol:@protocol(WQUnsavedEditing)] &&
+        [(UIViewController<WQUnsavedEditing> *)vc wq_needsLeaveConfirmation]) return YES;
+    for (UIViewController *child in vc.childViewControllers)   // every tab and every screen of a stack
+        if (wq_controller_has_unsaved(child)) return YES;
+    return vc.presentedViewController && vc.presentedViewController.presentingViewController == vc
+        && wq_controller_has_unsaved(vc.presentedViewController);
+}
+
+// An editor in any window (any tab, under any sheet, any window of the Home tab) with unsaved changes or
+// a save under way: switching the design would throw it away.
+static BOOL wq_any_unsaved_editor(void)
+{
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene.delegate isKindOfClass:WQSceneDelegate.class]) continue;
+        if (wq_controller_has_unsaved(((WQSceneDelegate *)scene.delegate).window.rootViewController)) return YES;
+    }
+    // The windows behind the one shown are in no tab.
+    return [gWQWindows anyUnsavedEditor];
+}
+
+// The New Design switch: refused (and turned back) while an editor has
+// unsaved changes, so they are saved or discarded there first.
+static BOOL wq_design_switch_allowed(UIViewController *host, UISwitch *toggle)
+{
+    if (!wq_any_unsaved_editor()) return YES;
+    [toggle setOn:wq_prism_enabled() animated:YES];
+    wq_alert(host, @"Unsaved changes", nil);
+    return NO;
+}
 
 // New Design switched in Settings: every window gets the other start screen.
 static void wq_apply_design(void)
@@ -8175,7 +12560,7 @@ static BOOL wq_confirm_full_scan(NSString *what, int64_t ids, double seconds)
         // The scan thread waits for exactly one answer. The alert can also go
         // away with no action (it was shown over a progress alert that got
         // dismissed, or never came up): that counts as Not Now, or the scan
-        // queue would wait until WQ Files is restarted.
+        // queue would wait until NVD Files is restarted.
         __block BOOL done = NO;   // main thread only
         void (^answer)(BOOL) = ^(BOOL yes) {
             if (done) return;
@@ -8268,9 +12653,30 @@ static BOOL wq_crashed_last_run_take(void)
     return crashed;
 }
 
+// New installations start with Flow, Favorites at the top and without
+// Reopen Last Folder. An update keeps what it had: an earlier run leaves WQ
+// settings behind (the update check, the last folder, hotd0g's carrier) or
+// the crash recorder's folder, and then nothing is written here.
+static void wq_apply_new_install_defaults(NSString *crashDir)
+{
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *domain = NSBundle.mainBundle.bundleIdentifier;
+    for (NSString *key in domain ? [defaults persistentDomainForName:domain] : defaults.dictionaryRepresentation)
+        if ([key hasPrefix:@"WQ"]) return;
+    BOOL isDir = NO;
+    if (crashDir.length && [NSFileManager.defaultManager fileExistsAtPath:crashDir isDirectory:&isDir]) return;
+    [defaults setInteger:WQHomeLayoutFlow forKey:@"WQHomeLayout"];
+    [defaults setBool:YES forKey:kWQFavoritesOnTopPref];
+    [defaults setBool:YES forKey:kWQReopenOffPref];
+    wq_log(@"settings: new installation: Flow, Favorites at the top, Reopen Last Folder off");
+}
+
 int main(int argc, char *argv[])
 {
     @autoreleasepool {
+        // Before anything else writes a setting or the crash folder.
+        wq_apply_new_install_defaults([NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject
+                                       stringByAppendingPathComponent:@"Crash"]);
         // Container folders get their bundle id from the LaunchServices database
         // when the identifier attribute can't be read (iOS 27.2).
         wq_set_container_label_resolver(wq_bundle_id_for_container);
@@ -8300,7 +12706,7 @@ int main(int argc, char *argv[])
             });
             if (crashed.length) {
                 gWQCrashedLastRun = YES;
-                wq_log(@"WQ Files crashed the last time it ran. Its crash report:\n%@\n(end of the crash report)", crashed);
+                wq_log(@"NVD Files crashed the last time it ran. Its crash report:\n%@\n(end of the crash report)", crashed);
             }
         }
         // The picked language when iOS launched the app in another one

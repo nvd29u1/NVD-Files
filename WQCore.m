@@ -1,6 +1,6 @@
 //
 //  WQCore.m
-//  WQ Files
+//  NVD Files
 //
 //  GPL-3.0-or-later.
 //

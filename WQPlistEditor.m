@@ -1,6 +1,6 @@
 //
 //  WQPlistEditor.m
-//  WQ Files
+//  NVD Files
 //
 //  GPL-3.0-or-later.
 //
@@ -71,7 +71,7 @@ static NSString *wqp_hex(NSData *data, NSUInteger max)
 static NSString *wqp_summary(id v)
 {
     switch (wqp_type(v)) {
-        case WQPTypeString: return [v length] ? WQPBoundedStringPreview(v) : WQLocalized(@"(empty)");
+        case WQPTypeString: return WQPBoundedStringPreviewLocalized(v, WQLocalized(@"(empty)"), WQLocalized(@" … (%lu chars)"));
         case WQPTypeInteger: case WQPTypeReal: return [v stringValue];
         case WQPTypeBoolean: return [v boolValue] ? WQLocalized(@"YES") : WQLocalized(@"NO");
         case WQPTypeDate: return WQPDateText(v);
@@ -79,7 +79,7 @@ static NSString *wqp_summary(id v)
         case WQPTypeDictionary: return WQLocalizedFormat(@"%lu keys", (unsigned long)[v count]);
         case WQPTypeArray: return WQLocalizedFormat(@"%lu items", (unsigned long)[v count]);
         case WQPTypeUID: return WQLocalized(@"keyed-archive reference");
-        case WQPTypeUnknown: return WQPBoundedStringPreview([v description]);
+        case WQPTypeUnknown: return WQPBoundedStringPreviewLocalized([v description], WQLocalized(@"(empty)"), WQLocalized(@" … (%lu chars)"));
     }
     return @"";
 }
@@ -177,13 +177,13 @@ static void wqp_alert(UIViewController *host, NSString *title, NSString *message
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     __weak typeof(self) weakSelf = self;
     if (self.isRoot) {
-        self.navigationItem.backAction = [UIAction actionWithHandler:^(UIAction *__unused a) { [weakSelf leave]; }];
+        wq_set_back_action(self, ^{ [weakSelf leave]; });
         [self load];
     } else {
-        self.navigationItem.backAction = [UIAction actionWithHandler:^(UIAction *__unused a) {
+        wq_set_back_action(self, ^{
             if ([weakSelf blockWhileSaving]) return;
             [weakSelf.navigationController popViewControllerAnimated:YES];
-        }];
+        });
     }
     [self updateBar];
 }
@@ -214,7 +214,17 @@ static void wqp_alert(UIViewController *host, NSString *title, NSString *message
         }
         NSPropertyListFormat format = NSPropertyListBinaryFormat_v1_0;
         NSError *parseError = nil;
-        id root = data ? [NSPropertyListSerialization propertyListWithData:data
+        // A binary plist can reference one object many times. Parsed
+        // immutably those stay shared; the editable copy gives each its own,
+        // so 150 bytes can turn into gigabytes. Count first.
+        id shared = data ? [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable
+                                                                     format:NULL error:&parseError] : nil;
+        NSUInteger budget = WQPMaxEditableNodes;
+        if (shared && !WQPCountNodes(shared, &budget)) {
+            data = nil;
+            error = WQLocalizedFormat(@"The property list is too large to edit (maximum %lu MiB).", (unsigned long)(WQPMaxSerializedBytes / (1024 * 1024)));
+        }
+        id root = data && shared ? [NSPropertyListSerialization propertyListWithData:data
                                                                   options:NSPropertyListMutableContainersAndLeaves
                                                                    format:&format error:&parseError] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{

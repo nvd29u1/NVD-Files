@@ -8,6 +8,7 @@
 import SwiftUI
 
 /// Beam variants.
+@available(iOS 26.0, *)
 public enum BeamStyle: Sendable {
     /// Comet circling the whole border with a soft inner glow (cards, inputs).
     case large
@@ -18,6 +19,7 @@ public enum BeamStyle: Sendable {
 }
 
 /// Outline the beam follows. Corner radii are circular so the beam hugs the edge exactly.
+@available(iOS 26.0, *)
 public enum BeamShape: Sendable {
     case rounded(CGFloat)
     case capsule
@@ -32,6 +34,7 @@ public enum BeamShape: Sendable {
 }
 
 /// Which way the beam travels when it circles the border (judged along the top edge).
+@available(iOS 26.0, *)
 public enum BeamDirection: Sendable {
     /// Default. Clockwise: moves left to right along the top edge.
     case leftToRight
@@ -42,6 +45,7 @@ public enum BeamDirection: Sendable {
 }
 
 /// Animation timings. Override per instance with `timing:`.
+@available(iOS 26.0, *)
 public struct BeamTiming: Sendable {
     /// Seconds for one full lap (orbit beams).
     public var rotateDuration: Double
@@ -60,6 +64,7 @@ public struct BeamTiming: Sendable {
 }
 
 /// Ready-made color sets. Any `[Color]` works too (first color = tail, last = head).
+@available(iOS 26.0, *)
 public enum BeamPalette {
     public static let colorful: [Color] = [
         Color(red: 0.25, green: 0.85, blue: 0.45),
@@ -139,6 +144,7 @@ public enum BeamPalette {
     ]
 }
 
+@available(iOS 26.0, *)
 public extension View {
     /// NVD plum beam (mận #7A2048 + pale highlight). iOS 17+ / macOS 14+ only:
     /// on older OS versions the view renders unchanged. `colorEffect` /

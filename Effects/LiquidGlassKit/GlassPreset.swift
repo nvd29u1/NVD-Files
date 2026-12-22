@@ -12,6 +12,7 @@ import SwiftUI
 ///     }
 /// }
 /// ```
+@available(iOS 26.0, *)
 public struct GlassPreset: Identifiable, Sendable, Hashable {
     /// The display name, unique within ``all``.
     public let name: String
@@ -53,6 +54,7 @@ public struct GlassPreset: Identifiable, Sendable, Hashable {
     }
 }
 
+@available(iOS 26.0, *)
 extension GlassTheme {
     /// Clear glass, 28 pt corners, almost no shadow or edge.
     public static let vapor = GlassTheme(

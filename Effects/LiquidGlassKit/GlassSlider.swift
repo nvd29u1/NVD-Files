@@ -5,6 +5,7 @@ import SwiftUI
 /// Values are clamped to `range`. With a `step`, values snap to
 /// `range.lowerBound + n * step`, so a range of `1...10` with a step of `2`
 /// produces 1, 3, 5, 7 and 9, never a value outside the range.
+@available(iOS 26.0, *)
 struct GlassSliderTrack: Equatable {
     let range: ClosedRange<Double>
     let step: Double?
@@ -84,6 +85,7 @@ struct GlassSliderTrack: Equatable {
 /// the slider as adjustable: swiping up or down moves it by one `step`, or by a
 /// tenth of the range when there is no step. Not available on tvOS, which has no
 /// drag gesture.
+@available(iOS 26.0, *)
 public struct GlassSlider: View {
     @Binding private var value: Double
     private let title: String

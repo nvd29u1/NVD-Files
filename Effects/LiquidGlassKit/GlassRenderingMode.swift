@@ -7,6 +7,7 @@ import SwiftUI
 /// `Material` blur otherwise. Force a path with
 /// ``SwiftUICore/View/glassRenderingMode(_:)``, for example to compare both looks
 /// side by side or to keep a consistent appearance across OS versions.
+@available(iOS 26.0, *)
 public enum GlassRenderingMode: String, Sendable, Hashable, CaseIterable {
 
     /// Native glass when available, otherwise the fallback.
@@ -48,11 +49,13 @@ public enum GlassRenderingMode: String, Sendable, Hashable, CaseIterable {
     }
 }
 
+@available(iOS 26.0, *)
 extension EnvironmentValues {
     /// The glass rendering mode for this view hierarchy. Defaults to ``GlassRenderingMode/automatic``.
     @Entry public var glassRenderingMode: GlassRenderingMode = .automatic
 }
 
+@available(iOS 26.0, *)
 extension View {
     /// Sets how glass surfaces in this view and its descendants are drawn.
     public func glassRenderingMode(_ mode: GlassRenderingMode) -> some View {

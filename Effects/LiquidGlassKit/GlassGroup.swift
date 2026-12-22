@@ -15,6 +15,7 @@ import SwiftUI
 ///     }
 /// }
 /// ```
+@available(iOS 26.0, *)
 public struct GlassGroup<Content: View>: View {
     private let spacing: CGFloat?
     private let content: Content

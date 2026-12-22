@@ -1,5 +1,6 @@
 import SwiftUI
 
+@available(iOS 26.0, *)
 extension View {
     /// Places a glass surface behind this view.
     ///
@@ -30,6 +31,7 @@ extension View {
 }
 
 /// Draws a glass surface behind its content. Use ``SwiftUICore/View/glassSurface(_:in:interactive:)``.
+@available(iOS 26.0, *)
 struct GlassSurfaceModifier: ViewModifier {
     let material: GlassMaterial?
     let shape: GlassShape?
@@ -99,6 +101,7 @@ struct GlassSurfaceModifier: ViewModifier {
 }
 
 /// Applies SwiftUI's native glass when the OS provides it, otherwise `fallback`.
+@available(iOS 26.0, *)
 private struct NativeGlass<Content: View, Fallback: View>: View {
     let content: Content
     let material: GlassMaterial

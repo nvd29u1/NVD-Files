@@ -9,6 +9,7 @@ import SwiftUI
 
 // MARK: - Resources
 
+@available(iOS 26.0, *)
 enum BeamBundle {
     /// The bundle that holds the compiled Metal library (`BorderBeam.metal`).
     ///
@@ -24,10 +25,12 @@ enum BeamBundle {
 
 // MARK: - Speed (environment)
 
+@available(iOS 26.0, *)
 private struct BeamSpeedKey: EnvironmentKey {
     static let defaultValue: Double = 1
 }
 
+@available(iOS 26.0, *)
 public extension EnvironmentValues {
     /// Speed multiplier for every beam below this view (1 = normal, 2 = twice as fast).
     var beamSpeed: Double {
@@ -36,6 +39,7 @@ public extension EnvironmentValues {
     }
 }
 
+@available(iOS 26.0, *)
 public extension View {
     /// Sets the speed of every `BorderBeam` / `.borderBeam` inside this view.
     ///
@@ -49,6 +53,7 @@ public extension View {
 
 /// Accumulates the beam phase frame by frame, so the speed can change at any moment without the
 /// beam jumping (a plain `time / duration` would teleport it whenever the rate changes).
+@available(iOS 26.0, *)
 private final class BeamClock {
     private var last: Date?
     private(set) var phase: Double = Double.random(in: 0..<1)
@@ -75,7 +80,7 @@ private final class BeamClock {
 /// - the timeline is paused while the beam is inactive (after the fade) and under Reduce Motion
 ///
 /// iOS 17+ only: `colorEffect` and `ShaderLibrary` do not exist below iOS 17.
-@available(iOS 17, *)
+@available(iOS 26.0, *)
 struct BeamLayer: View {
     let shape: BeamShape
     let style: BeamStyle
@@ -153,6 +158,7 @@ struct BeamLayer: View {
     }
 }
 
+@available(iOS 26.0, *)
 public extension View {
     /// Adds an animated border beam to any view.
     ///
@@ -160,7 +166,6 @@ public extension View {
     ///     MyView().borderBeam(shape: .rounded(12), colors: BeamPalette.single(.cyan))
     ///
     /// iOS 17+ only: `colorEffect` / `ShaderLibrary` are iOS 17 APIs.
-    @available(iOS 17, *)
     func borderBeam(
         shape: BeamShape = .rounded(26),
         style: BeamStyle = .large,

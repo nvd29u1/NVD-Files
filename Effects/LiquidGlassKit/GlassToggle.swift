@@ -15,6 +15,7 @@ import SwiftUI
 /// the view's tint color when `tint` is `nil`. VoiceOver reads it as a regular
 /// switch, because the style keeps SwiftUI's own `Toggle` as its accessibility
 /// representation.
+@available(iOS 26.0, *)
 public struct LiquidGlassToggleStyle: ToggleStyle {
     /// The glass material of the track while the toggle is off, or `nil` to use the theme's material.
     public var material: GlassMaterial?
@@ -89,6 +90,7 @@ public struct LiquidGlassToggleStyle: ToggleStyle {
     }
 }
 
+@available(iOS 26.0, *)
 extension ToggleStyle where Self == LiquidGlassToggleStyle {
     /// A switch with a glass track in the theme's material, filled with the tint color when on.
     public static var liquidGlass: LiquidGlassToggleStyle { LiquidGlassToggleStyle() }

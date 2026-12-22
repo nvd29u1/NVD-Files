@@ -10,6 +10,7 @@ import SwiftUI
 ///     }
 /// }
 /// ```
+@available(iOS 26.0, *)
 public struct GlassCard<Content: View>: View {
     private let material: GlassMaterial?
     private let shape: GlassShape?

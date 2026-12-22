@@ -1,6 +1,7 @@
 import SwiftUI
 
 /// The direction a ``GlassGradient`` runs in.
+@available(iOS 26.0, *)
 public enum GlassGradientDirection: String, Sendable, Hashable, CaseIterable {
     /// Top to bottom.
     case vertical
@@ -37,6 +38,7 @@ public enum GlassGradientDirection: String, Sendable, Hashable, CaseIterable {
 /// Use it through ``SwiftUICore/View/glassGradient(_:direction:intensity:material:in:interactive:)``.
 /// `intensity` is the opacity of the colors over the glass. It is clamped to `0...1`
 /// in the initializer and on assignment, and NaN becomes 0.
+@available(iOS 26.0, *)
 public struct GlassGradient: Sendable, Hashable {
     /// The gradient's colors, from ``GlassGradientDirection/startPoint`` to ``GlassGradientDirection/endPoint``.
     public var colors: [Color]
@@ -63,6 +65,7 @@ public struct GlassGradient: Sendable, Hashable {
     }
 }
 
+@available(iOS 26.0, *)
 extension View {
     /// Places a glass surface with a gradient tint behind this view.
     ///
@@ -103,6 +106,7 @@ extension View {
 }
 
 /// Draws a gradient inside the glass outline, under the content and over the glass.
+@available(iOS 26.0, *)
 struct GlassGradientModifier: ViewModifier {
     let gradient: GlassGradient
     let material: GlassMaterial?

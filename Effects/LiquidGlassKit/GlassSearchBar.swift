@@ -10,6 +10,7 @@ import SwiftUI
 ///     runSearch(query)
 /// }
 /// ```
+@available(iOS 26.0, *)
 public struct GlassSearchBar: View {
     @Binding private var text: String
     private let prompt: String

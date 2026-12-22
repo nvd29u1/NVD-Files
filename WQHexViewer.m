@@ -1,6 +1,6 @@
 //
 //  WQHexViewer.m
-//  WQ Files
+//  NVD Files
 //
 //  GPL-3.0-or-later.
 //
@@ -151,7 +151,7 @@ static void wqh_alert(UIViewController *host, NSString *title, NSString *message
     self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
     self.tableView.rowHeight = 20;
     __weak typeof(self) weakSelf = self;
-    self.navigationItem.backAction = [UIAction actionWithHandler:^(UIAction *__unused a) { [weakSelf leave]; }];
+    wq_set_back_action(self, ^{ [weakSelf leave]; });
     NSString *path = _path;
     dispatch_async(_queue, ^{
         // Size, identity and save version all come from one stat snapshot,
@@ -231,6 +231,7 @@ static void wqh_alert(UIViewController *host, NSString *title, NSString *message
     NSString *prompt = _status ?: WQLocalizedFormat(@"%@ · %llu bytes%@%@", size, _size,
                                    _edits.count ? WQLocalizedFormat(@" · %lu changed", (unsigned long)_edits.count) : @"",
                                    _editState.saving ? WQLocalized(@" · Saving…") : @"");
+    if (_readOnly && !_status) prompt = [prompt stringByAppendingFormat:@" · %@", WQLocalized(@"read only")];
     self.navigationItem.prompt = prompt;
     NSMutableArray *items = [NSMutableArray array];
     if (!_readOnly) {
@@ -468,6 +469,13 @@ static void wqh_alert(UIViewController *host, NSString *title, NSString *message
                     return;
                 }
                 self->_version = savedVersion;
+                // A search started before the save read the old bytes: it is
+                // dropped (its "Searching" status with it) rather than shown.
+                if (self->_searchCancel) {
+                    [self->_searchCancel cancel];
+                    self->_searchCancel = nil;
+                }
+                self->_searchGeneration++;
                 self->_status = nil;
                 if (self->_editState.revision == savedRevision) [self->_edits removeAllObjects];
                 [self->_pages removeAllObjects];
@@ -614,7 +622,8 @@ static void wqh_alert(UIViewController *host, NSString *title, NSString *message
         if (fd >= 0) close(fd);
         BOOL cancelled = cancel.cancelled;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (cancelled || generation != self->_searchGeneration || !wqh_is_visible(self)) return;
+            if (cancelled || generation != self->_searchGeneration || !wqh_is_visible(self) ||
+                !(version == self->_version || [version isEqual:self->_version])) return;
             if (self->_searchCancel == cancel) self->_searchCancel = nil;
             self->_status = nil;
             [self updateBar];

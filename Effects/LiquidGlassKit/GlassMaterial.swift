@@ -9,6 +9,7 @@ import SwiftUI
 ///   native `Glass` value (see ``nativeDescription``).
 /// - On earlier systems, and on visionOS, it is approximated with a SwiftUI
 ///   `Material` blur plus a translucent tint overlay.
+@available(iOS 26.0, *)
 public enum GlassMaterial: Sendable, Hashable {
 
     /// Highly transparent glass with a light blur.
@@ -86,6 +87,7 @@ public enum GlassMaterial: Sendable, Hashable {
 
 #if !os(visionOS)
 @available(iOS 26, macOS 26, tvOS 26, watchOS 26, *)
+@available(iOS 26.0, *)
 extension GlassMaterial {
     /// The SwiftUI `Glass` value drawn on the native rendering path.
     func nativeGlass(interactive: Bool) -> Glass {

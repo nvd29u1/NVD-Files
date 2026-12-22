@@ -7,6 +7,7 @@ import SwiftUI
 /// get a SwiftUI `Shape` for drawing.
 ///
 /// Negative radii are treated as zero.
+@available(iOS 26.0, *)
 public enum GlassShape: Sendable, Hashable {
 
     /// A rectangle with continuous rounded corners.

@@ -1,6 +1,7 @@
 import SwiftUI
 
 /// Decides whether a drag on a ``GlassSheet`` should dismiss it.
+@available(iOS 26.0, *)
 public enum GlassSheetDismissal {
     /// Downward drag distance, in points, that dismisses the sheet.
     public static let distanceThreshold: CGFloat = 120
@@ -23,6 +24,7 @@ public enum GlassSheetDismissal {
 /// accessibility escape gesture. Use ``SwiftUICore/View/glassSheet(isPresented:material:content:)``.
 ///
 /// Not available on tvOS, which has no drag gesture.
+@available(iOS 26.0, *)
 public struct GlassSheet<SheetContent: View>: ViewModifier {
     @Binding private var isPresented: Bool
     private let material: GlassMaterial?
@@ -95,6 +97,7 @@ public struct GlassSheet<SheetContent: View>: ViewModifier {
     }
 }
 
+@available(iOS 26.0, *)
 extension View {
     /// Presents a glass bottom sheet over this view while `isPresented` is `true`.
     @available(tvOS, unavailable)

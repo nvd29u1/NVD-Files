@@ -2,20 +2,20 @@
 
 # NVD Files
 
-[![Platform](https://img.shields.io/badge/Platform-iOS%2026.0%E2%80%9327.3%20b1-blue?style=flat-square)](https://github.com/nvd29u1/NVD-Files)
+[![Platform](https://img.shields.io/badge/Platform-iOS%2015.0%2B-blue?style=flat-square)](https://github.com/nvd29u1/NVD-Files)
 [![License](https://img.shields.io/badge/License-GPL--3.0-green?style=flat-square)](LICENSE)
 [![Swift](https://img.shields.io/badge/Swift-5-orange?style=flat-square)](https://swift.org)
 
-**NVD Files** là trình quản lý tệp cho iOS: duyệt tệp của app, quản lý dữ liệu app và dọn bộ nhớ đệm — không cần jailbreak. Dựa trên WQFiles 0.9.50.
+**NVD Files** là trình quản lý tệp cho iOS: duyệt tệp của app, quản lý dữ liệu app và dọn bộ nhớ đệm — không cần jailbreak. Dựa trên WQFiles 0.9.80.
 
-- Phiên bản: 3.0.0 (build 4)
+- Phiên bản: 3.0.1 (build 1)
 - Bundle ID: `com.NVD.st`
 - App Group: `group.com.NVD.st`
-- iOS tối thiểu: 26.0
+- iOS tối thiểu: 15.0
 - Ngôn ngữ: tiếng Việt, tiếng Anh
 - Giấy phép: GPL-3.0 (xem `LICENSE`)
 
-Nhờ kỹ thuật `worse_query`, app mở được thư mục dữ liệu của các app khác, App Group, Extension Data và Internal Daemons.
+Nhờ kỹ thuật `worse_query` và `hotd0g`, app mở được thư mục dữ liệu của các app khác, App Group, Extension Data và Internal Daemons.
 
 ## Tính năng chính
 
@@ -34,7 +34,7 @@ Nhờ kỹ thuật `worse_query`, app mở được thư mục dữ liệu của
 
 ## Cài đặt
 
-1. Tải file `.ipa` ở mục [Releases](https://github.com/nvd29u1/NVD-Files/releases) (bản mới nhất là 3.0.0).
+1. Tải file `.ipa` ở mục [Releases](https://github.com/nvd29u1/NVD-Files/releases) (bản mới nhất là 3.0.1).
 2. Cài qua **SideStore** bằng chứng chỉ cá nhân của bạn. App cần App Group `group.com.NVD.st` (đã có trong entitlements đi kèm mã nguồn).
 3. **Không chạy trong LiveContainer** — app khách trong LiveContainer không có App Group riêng nên `worse_query` không chạy được.
 
@@ -47,8 +47,9 @@ Nhờ kỹ thuật `worse_query`, app mở được thư mục dữ liệu của
 
 ## Hỗ trợ iOS
 
-- iOS tối thiểu 26.0. Đã dùng trên iPhone chạy **iOS 27.0**.
-- ⚠️ **Đừng cập nhật quá iOS 27.3 beta 1.** Apple đã vá `worse_query` ở **iOS 27.3 beta 2** (build 24C5049d): trên bản đó app không mở được thư mục của app khác. App vẫn dùng được tới iOS 27.3 beta 1.
+- iOS tối thiểu 15.0. Tác vụ Phím tắt cần iOS 16 trở lên.
+- iOS 15–18, iOS 27.3 beta 2 trở lên và chữ ký thiếu App Group dùng lõi `hotd0g` (iOS 18 và 27 cần FileProvider carrier khi ký, quyền Siri cho hotd0g: xem `entitlements-hotd0g.plist`).
+- iOS 26/27 tới 27.3 beta 1 dùng lõi `worse_query`, cần chữ ký giữ App Group `group.com.NVD.st`.
 
 ## Giấy phép
 

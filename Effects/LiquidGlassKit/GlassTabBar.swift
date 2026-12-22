@@ -1,6 +1,7 @@
 import SwiftUI
 
 /// One item in a ``GlassTabBar``.
+@available(iOS 26.0, *)
 public struct GlassTab<Value: Hashable>: Identifiable {
     public let title: String
     public let systemImage: String
@@ -42,9 +43,11 @@ public struct GlassTab<Value: Hashable>: Identifiable {
     }
 }
 
+@available(iOS 26.0, *)
 extension GlassTab: Sendable where Value: Sendable {}
 
 /// A round button shown after the tabs of a ``GlassTabBar`` for the screen's primary action.
+@available(iOS 26.0, *)
 public struct GlassTabBarAction {
     /// Read by VoiceOver; not shown on screen.
     public let title: String
@@ -70,6 +73,7 @@ public struct GlassTabBarAction {
 
 /// Collects ``GlassTab`` values, with support for `if`, `if`/`else` and `for` loops.
 @resultBuilder
+@available(iOS 26.0, *)
 public enum GlassTabBuilder<Value: Hashable> {
     public static func buildExpression(_ tab: GlassTab<Value>) -> [GlassTab<Value>] { [tab] }
     public static func buildBlock(_ components: [GlassTab<Value>]...) -> [GlassTab<Value>] { components.flatMap { $0 } }
@@ -112,6 +116,7 @@ public enum GlassTabBuilder<Value: Hashable> {
 ///     GlassTab("Search", systemImage: "magnifyingglass", value: Screen.search)
 /// }
 /// ```
+@available(iOS 26.0, *)
 public struct GlassTabBar<Value: Hashable>: View {
     @Binding private var selection: Value
     private let tabs: [GlassTab<Value>]
@@ -250,6 +255,7 @@ public struct GlassTabBar<Value: Hashable>: View {
 ///
 /// It is centered on the icon's top-trailing corner, grows with its text and is
 /// never narrower than it is tall, so a single digit reads as a circle.
+@available(iOS 26.0, *)
 struct TabBadge: View {
     let label: String
 
@@ -274,6 +280,7 @@ struct TabBadge: View {
 ///
 /// An `HStack` cannot do this: the capsule's height depends on Dynamic Type,
 /// and a flexible square in a stack takes its side from the width it is offered.
+@available(iOS 26.0, *)
 struct TabBarActionLayout: Layout {
     let spacing: CGFloat
 

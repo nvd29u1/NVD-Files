@@ -1,6 +1,6 @@
 //
 //  WQSharing.m
-//  WQ Files temporary exports and share sheets
+//  NVD Files temporary exports and share sheets
 //  GPL-3.0-or-later.
 //
 
@@ -193,9 +193,22 @@ void wq_share(UIViewController *host, NSString *path, UIView *source)
     });
 }
 
+
+// What a ZIP leaves out, in one message: items that couldn't be read, and
+// links or special files, which a ZIP doesn't hold.
+static NSString *wq_zip_left_out_note(NSUInteger unreadable, NSUInteger special)
+{
+    NSMutableArray<NSString *> *parts = [NSMutableArray new];
+    if (unreadable == 1) [parts addObject:WQLocalized(@"1 item couldn't be read (no permission) and is not in the ZIP.")];
+    else if (unreadable) [parts addObject:WQLocalizedFormat(@"%lu items couldn't be read (no permission) and are not in the ZIP.", (unsigned long)unreadable)];
+    if (special == 1) [parts addObject:WQLocalized(@"1 link or special file is not in the ZIP; a ZIP can't hold it.")];
+    else if (special) [parts addObject:WQLocalizedFormat(@"%lu links or special files are not in the ZIP; a ZIP can't hold them.", (unsigned long)special)];
+    return [parts componentsJoinedByString:@" "];
+}
+
 static NSString *wq_zip_name(NSString *dir);
 
-// Zips a folder (WQ Files' own ZIP writer) and opens the
+// Zips a folder (NVD Files' own ZIP writer) and opens the
 // share sheet, so a backup can go out over AirDrop, Files, Mail…
 void wq_share_folder(UIViewController *host, NSString *dir, NSString *zipName, UIView *source)
 {
@@ -231,7 +244,7 @@ void wq_share_folder(UIViewController *host, NSString *dir, NSString *zipName, U
         NSString *outDir = wq_unique_export_directory();
         preparation.exportDir = outDir;
         NSString *zip = outDir ? [outDir stringByAppendingPathComponent:[safe stringByAppendingPathExtension:@"zip"]] : nil;
-        // WQ Files' own ZIP writer, reading through access tokens. iOS's
+        // NVD Files' own ZIP writer, reading through access tokens. iOS's
         // folder zipper (NSFileCoordinator) gives up on the whole folder when
         // one file refuses reading, and every app folder holds a root-only
         // metadata plist; those files are left out here instead.
@@ -249,7 +262,7 @@ void wq_share_folder(UIViewController *host, NSString *dir, NSString *zipName, U
         NSString *why = zipError ?: @"Could not create the ZIP";
         wq_log(@"share zip: %@ -> %@ %@ (%lu unreadable, %lu container metadata, %lu links or special files left out)", dir,
                zip.lastPathComponent, ok ? @"OK" : why, (unsigned long)io.unreadable, (unsigned long)io.expectedUnreadable, (unsigned long)skipped);
-        NSUInteger unreadable = io.unreadable;
+        NSUInteger unreadable = io.unreadable, special = skipped;
         dispatch_async(dispatch_get_main_queue(), ^{
             UIViewController *strongHost = preparation.host;
             UIViewController *hudPresenter = hud.presentingViewController;
@@ -264,14 +277,14 @@ void wq_share_folder(UIViewController *host, NSString *dir, NSString *zipName, U
                     }
                     return;
                 }
-                if (unreadable == 0) {
+                if (unreadable == 0 && special == 0) {
                     if (!wq_present_share(strongHost, zip, outDir, source)) wq_remove_export(outDir);
                     return;
                 }
-                // Say that the ZIP is incomplete before it goes anywhere.
-                NSString *note = unreadable == 1
-                    ? WQLocalized(@"1 item couldn't be read (no permission) and is not in the ZIP.")
-                    : WQLocalizedFormat(@"%lu items couldn't be read (no permission) and are not in the ZIP.", (unsigned long)unreadable);
+                // Say that the ZIP is incomplete before it goes anywhere: items
+                // that couldn't be read, and links or special files, which a
+                // ZIP doesn't hold (the web server's ZIP says the same).
+                NSString *note = wq_zip_left_out_note(unreadable, special);
                 UIAlertController *ask = wq_alert_controller(@"Some items left out", note, UIAlertControllerStyleAlert);
                 [ask addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, ^(UIAlertAction *__unused a) {
                     wq_remove_export(outDir);

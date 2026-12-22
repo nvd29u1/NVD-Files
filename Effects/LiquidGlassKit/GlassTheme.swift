@@ -13,6 +13,7 @@ import SwiftUI
 /// Numeric values are kept in range whether they are passed to the initializer
 /// or assigned later: the shadow radius stays between 0 and ``maximumShadowRadius``,
 /// opacities in `0...1`, and NaN becomes zero.
+@available(iOS 26.0, *)
 public struct GlassTheme: Sendable, Hashable {
 
     /// Material used when a component does not specify one.
@@ -84,11 +85,13 @@ public struct GlassTheme: Sendable, Hashable {
     )
 }
 
+@available(iOS 26.0, *)
 extension EnvironmentValues {
     /// The glass theme for this view hierarchy. Defaults to ``GlassTheme/standard``.
     @Entry public var glassTheme: GlassTheme = .standard
 }
 
+@available(iOS 26.0, *)
 extension View {
     /// Sets the default glass appearance for this view and its descendants.
     public func glassTheme(_ theme: GlassTheme) -> some View {
@@ -96,6 +99,7 @@ extension View {
     }
 }
 
+@available(iOS 26.0, *)
 extension Comparable {
     /// `self` limited to `range`. A floating-point NaN is returned unchanged,
     /// so callers that accept arbitrary input check `isNaN` first.
@@ -104,6 +108,7 @@ extension Comparable {
     }
 }
 
+@available(iOS 26.0, *)
 extension FloatingPoint {
     /// `self` limited to `range`, with NaN replaced by the range's lower bound.
     func clampedReplacingNaN(to range: ClosedRange<Self>) -> Self {

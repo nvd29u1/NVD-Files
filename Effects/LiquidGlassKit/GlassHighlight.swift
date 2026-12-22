@@ -5,6 +5,7 @@ import SwiftUI
 /// Apply it with ``SwiftUICore/View/glassHighlight(_:color:in:)``. Each highlight
 /// repeats every ``period`` seconds. When the user turns on *Reduce Motion*, no
 /// highlight is drawn.
+@available(iOS 26.0, *)
 public enum GlassHighlight: String, Sendable, Hashable, CaseIterable {
     /// A soft band of light that sweeps from the leading to the trailing edge.
     case shimmer
@@ -53,6 +54,7 @@ public enum GlassHighlight: String, Sendable, Hashable, CaseIterable {
     static let breathePeak = 0.18
 }
 
+@available(iOS 26.0, *)
 extension View {
     /// Draws an animated highlight over this view, inside a glass outline.
     ///
@@ -78,6 +80,7 @@ extension View {
     }
 }
 
+@available(iOS 26.0, *)
 struct GlassHighlightModifier: ViewModifier {
     let highlight: GlassHighlight?
     let color: Color
@@ -105,6 +108,7 @@ struct GlassHighlightModifier: ViewModifier {
 }
 
 /// One frame of a highlight.
+@available(iOS 26.0, *)
 struct GlassHighlightLayer: View {
     let highlight: GlassHighlight
     let color: Color

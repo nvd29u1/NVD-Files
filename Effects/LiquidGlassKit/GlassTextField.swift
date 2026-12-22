@@ -9,6 +9,7 @@ import SwiftUI
 ///
 /// GlassTextField("Email", text: $email, systemImage: "envelope")
 /// ```
+@available(iOS 26.0, *)
 public struct GlassTextField: View {
     private let title: String
     private let systemImage: String?

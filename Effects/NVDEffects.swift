@@ -31,6 +31,7 @@ import UIKit
 /// card, no mode button. The UIHostingController is retained here; its
 /// view fills this view. Callers insert it below the labels and remove
 /// it when the element stops loading, so the animation never runs idle.
+@available(iOS 26.0, *)
 @objc final class NVDSiriWaveView: UIView {
     private var hosting: UIHostingController<SiriMetalView>?
 
@@ -69,7 +70,7 @@ import UIKit
 /// C entry point for the ObjC scan screens (see NVDEffects.h).
 @_cdecl("nvd_siri_wave_view")
 public func nvd_siri_wave_view() -> UIView? {
-    guard NVDSiriWaveView.canRender else { return nil }
+    guard #available(iOS 26.0, *), NVDSiriWaveView.canRender else { return nil }
     return NVDSiriWaveView(frame: .zero)
 }
 
@@ -78,6 +79,7 @@ public func nvd_siri_wave_view() -> UIView? {
 /// it over a functional card as that card's border — never as a separate
 /// decorative card. The beam overlay draws nothing away from the edge,
 /// so the card's labels stay fully visible through it.
+@available(iOS 26.0, *)
 @objc final class NVDBeamBorderView: UIView {
     private var hosting: UIHostingController<AnyView>?
 
@@ -109,6 +111,6 @@ public func nvd_siri_wave_view() -> UIView? {
 /// `radius` is the corner radius of the card this view borders.
 @_cdecl("nvd_beam_border_view")
 public func nvd_beam_border_view(_ radius: Double) -> UIView? {
-    guard NVDSiriWaveView.canRender else { return nil }
+    guard #available(iOS 26.0, *), NVDSiriWaveView.canRender else { return nil }
     return NVDBeamBorderView(radius: CGFloat(radius))
 }

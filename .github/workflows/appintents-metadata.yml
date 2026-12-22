@@ -1,4 +1,4 @@
-# Tạo Metadata.appintents + default.metallib cho NVD Files 3.0.0 build 4
+# Tạo Metadata.appintents + default.metallib cho NVD Files 3.0.1
 # trên macOS rồi ký lại IPA.
 #
 # Vấn đề: bản build trên Linux có code Shortcuts (10 action) trong binary
@@ -8,7 +8,7 @@
 # biên dịch được trên Linux, nên workflow này biên dịch chúng thành
 # default.metallib rồi mới ký lại.
 # Workflow chạy processor trên runner macOS, nhúng metadata + metallib vào
-# bản copy của IPA 3.0.0 build 4 (chưa ký, tải từ Release), ký lại ad-hoc
+# bản copy của IPA 3.0.1 (chưa ký, tải từ Release), ký lại ad-hoc
 # bằng zsign, đăng artifact. Build đã là 3 từ lúc build Linux nên KHÔNG
 # đổi build ở đây nữa.
 #
@@ -27,7 +27,7 @@ jobs:
   appintents:
     runs-on: macos-26
     steps:
-      - name: Checkout source 3.0.0 build 4
+      - name: Checkout source 3.0.1
         uses: actions/checkout@v4
 
       - name: Show Xcode and SDK
@@ -40,24 +40,24 @@ jobs:
           xcrun --sdk iphoneos --find metal
           xcrun --sdk iphoneos --find metallib
 
-      - name: Download unsigned IPA 3.0.0 build 4 from Release
+      - name: Download unsigned IPA 3.0.1 from Release
         run: |
           set -euo pipefail
-          curl -sL -o NVD-Files-v300.ipa https://github.com/nvd29u1/NVD-Files/releases/download/v3.0.0/NVD-Files-v300-VN.ipa
-          ls -l NVD-Files-v300.ipa
-          test "$(stat -f%z NVD-Files-v300.ipa)" = "2413357"
-          echo "a8ecbf5d2f00cb07b1a737bfddec7079f943a54860ffcbf7058b9651d17267f7  NVD-Files-v300.ipa" | shasum -a 256 -c -
+          curl -sL -o NVD-Files-v301-unsigned.ipa https://github.com/nvd29u1/NVD-Files/releases/download/v3.0.1/NVD-Files-v301-unsigned.ipa
+          ls -l NVD-Files-v301-unsigned.ipa
+          test "$(stat -f%z NVD-Files-v301-unsigned.ipa)" = "2673164"
+          echo "574a94f287338994b45100ffc9b4d8099795f11d1ba423c9791fcb4c06e477cc  NVD-Files-v301-unsigned.ipa" | shasum -a 256 -c -
 
       - name: Unzip IPA
         run: |
           set -euo pipefail
           mkdir -p work
-          ditto -x -k NVD-Files-v300.ipa work
+          ditto -x -k NVD-Files-v301-unsigned.ipa work
           ls work/Payload/
           test -d work/Payload/NVDFiles.app
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" work/Payload/NVDFiles.app/Info.plist
-          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" work/Payload/NVDFiles.app/Info.plist)" = "3.0.0"
-          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" work/Payload/NVDFiles.app/Info.plist)" = "4"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" work/Payload/NVDFiles.app/Info.plist)" = "3.0.1"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" work/Payload/NVDFiles.app/Info.plist)" = "1"
 
       - name: Compile Metal shaders (Siri + BorderBeam)
         run: |
@@ -86,14 +86,14 @@ jobs:
             xcrun appintentsmetadataprocessor --output "$GITHUB_WORKSPACE/work/Payload/NVDFiles.app" \
               --toolchain-dir "$SWIFT_TOOLCHAIN" --module-name WQFiles \
               --sdk-root "$SDK" --xcode-version "${XCODE_BUILD:-unknown}" --platform-family iOS \
-              --deployment-target 26.0 --target-triple arm64-apple-ios26.0 \
+              --deployment-target 16.0 --target-triple arm64-apple-ios16.0 \
               --source-file-list /tmp/appintents-sources.txt \
               --swift-const-vals-list /tmp/appintents-constvalues.txt \
               --force 2>&1 | tee "$GITHUB_WORKSPACE/work/appintents.log"
           }
           if ! run_processor; then
             echo "processor failed with Linux const-values - recompiling WQShortcuts.swift on macOS"
-            xcrun --sdk iphoneos swiftc -target arm64-apple-ios26.0 -sdk "$SDK" -module-name WQFiles \
+            xcrun --sdk iphoneos swiftc -target arm64-apple-ios16.0 -sdk "$SDK" -module-name WQFiles \
               -parse-as-library -O -swift-version 5 -module-cache-path /tmp/ModuleCache \
               -import-objc-header WQShortcuts.h \
               -emit-const-values-path /tmp/WQShortcutsIntents-macos.swiftconstvalues \
@@ -144,36 +144,36 @@ jobs:
           set -euo pipefail
           rm -rf work/Payload/NVDFiles.app/_CodeSignature
           cd work
-          ditto -c -k --sequesterRsrc --keepParent Payload ../NVD-Files-v300-unsigned-b4.ipa
+          ditto -c -k --sequesterRsrc --keepParent Payload ../NVD-Files-v301-unsigned2.ipa
           cd ..
-          ./zsign-src/bin/zsign -a -z 9 -e entitlements.plist -o NVD-Files-v300-VN-pig-adhoc.ipa NVD-Files-v300-unsigned-b4.ipa
-          ls -l NVD-Files-v300-VN-pig-adhoc.ipa
-          shasum -a 256 NVD-Files-v300-VN-pig-adhoc.ipa
+          ./zsign-src/bin/zsign -a -z 9 -e entitlements.plist -o NVD-Files-v301.ipa NVD-Files-v301-unsigned2.ipa
+          ls -l NVD-Files-v301.ipa
+          shasum -a 256 NVD-Files-v301.ipa
 
       - name: Verify re-signed IPA
         run: |
           set -euo pipefail
-          mkdir -p verify && ditto -x -k NVD-Files-v300-VN-pig-adhoc.ipa verify
+          mkdir -p verify && ditto -x -k NVD-Files-v301.ipa verify
           test -d verify/Payload/NVDFiles.app/Metadata.appintents
           test -f verify/Payload/NVDFiles.app/Metadata.appintents/extract.actionsdata
           test -f verify/Payload/NVDFiles.app/default.metallib
           test -f verify/Payload/NVDFiles.app/ReleaseNotes/RELEASE_NOTES_2.1.md
-          test -f verify/Payload/NVDFiles.app/ReleaseNotes/RELEASE_NOTES_3.0.0.md
+          test -f verify/Payload/NVDFiles.app/ReleaseNotes/RELEASE_NOTES_3.0.1.md
           test -d verify/Payload/NVDFiles.app/_CodeSignature
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" verify/Payload/NVDFiles.app/Info.plist
-          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" verify/Payload/NVDFiles.app/Info.plist)" = "3.0.0"
-          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" verify/Payload/NVDFiles.app/Info.plist)" = "4"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" verify/Payload/NVDFiles.app/Info.plist)" = "3.0.1"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" verify/Payload/NVDFiles.app/Info.plist)" = "1"
           codesign -dvvv verify/Payload/NVDFiles.app 2>&1 | tail -5
           codesign -d --entitlements :- verify/Payload/NVDFiles.app 2>/dev/null | grep -A2 application-groups
-          unzip -l NVD-Files-v300-VN-pig-adhoc.ipa | grep -c "Metadata.appintents"
-          unzip -l NVD-Files-v300-VN-pig-adhoc.ipa | grep -c "default.metallib"
+          unzip -l NVD-Files-v301.ipa | grep -c "Metadata.appintents"
+          unzip -l NVD-Files-v301.ipa | grep -c "default.metallib"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nvd-files-v30-b4
+          name: nvd-files-v301
           path: |
-            NVD-Files-v300-VN-pig-adhoc.ipa
+            NVD-Files-v301.ipa
             Metadata.appintents
             default.metallib
             work/appintents.log

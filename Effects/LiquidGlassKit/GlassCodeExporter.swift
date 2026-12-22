@@ -15,6 +15,7 @@ import SwiftUI
 /// Standard SwiftUI colors such as `.blue` are written by name. Other colors are
 /// resolved in a default (light) environment and written as sRGB components,
 /// so a dynamic color exports its light appearance.
+@available(iOS 26.0, *)
 public struct GlassCodeExporter: Sendable {
     /// Spaces per indentation level in ``viewCode(named:theme:renderingMode:highlight:)``,
     /// kept between 0 and ``maximumIndentWidth``.

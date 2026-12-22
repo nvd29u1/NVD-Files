@@ -1,5 +1,6 @@
 import SwiftUI
 
+@available(iOS 26.0, *)
 extension View {
     /// Plays the system selection feedback when `trigger` changes and `condition` holds.
     ///
@@ -13,6 +14,7 @@ extension View {
     }
 }
 
+@available(iOS 26.0, *)
 private struct SelectionFeedbackModifier<Trigger: Equatable>: ViewModifier {
     let trigger: Trigger
     let condition: (Trigger, Trigger) -> Bool
