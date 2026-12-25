@@ -10197,8 +10197,8 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
 {
     // section 2: Access Route, hotd0g Local Setup, Reset Access Cache (last, and
     // only where worse_query can run: it repairs worse_query's App Group cache)
-    // section 0, row 11: Restore Windows
-    return section == 0 ? 12 : section == 1 ? 7 : (wq_worse_query_supported_os() ? 3 : 2);
+    // section 0, row 10: Restore Windows (Check for Updates removed in NVD)
+    return section == 0 ? 11 : section == 1 ? 7 : (wq_worse_query_supported_os() ? 3 : 2);
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
@@ -10247,7 +10247,7 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
         wq_configure_shortcuts_row(cell, c, indexPath.row == 8);
         return cell;
     }
-    if (indexPath.section == 0 && indexPath.row == 11) {
+    if (indexPath.section == 0 && indexPath.row == 10) {
         c.text = WQLocalizedNullable(@"Restore Windows");
         c.image = [UIImage systemImageNamed:@"square.on.square"];
         UISwitch *toggle = [UISwitch new];
@@ -10260,7 +10260,7 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    if (indexPath.section == 0 && indexPath.row == 8) {
+    if (indexPath.section == 0 && indexPath.row == 7) {
         c.text = WQLocalizedNullable(@"App Store Icons");
         c.image = [UIImage systemImageNamed:@"app.badge"];
         UISwitch *toggle = [UISwitch new];
@@ -10297,8 +10297,7 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
             else if (indexPath.row == 3) {
                 [defaults setBool:!on forKey:kWQReopenOffPref];
                 if (!on) [defaults removeObjectForKey:kWQLastFolderPref];
-            } else if (indexPath.row == 4) [defaults setBool:!on forKey:kWQUpdateCheckOffPref];
-            else if (indexPath.row == 5) {
+            } else if (indexPath.row == 4) {
                 if (!wq_design_switch_allowed(weakSelf, (UISwitch *)action.sender)) return;
                 // Settings is a sheet over the tabs: close it, then swap the screens.
                 wq_set_prism_enabled(on);
@@ -11778,7 +11777,7 @@ UITabBarController *wq_windows_testing_tabs(BOOL atLaunch)
 {
     // System Groups is the extra last row, on iOS 27 only.
     if (section == 3) return wq_worse_query_supported_os() ? 3 : 2;   // Access Route, hotd0g Local Setup, Reset Access Cache (worse_query only)
-    if (section == 2) return 12;   // row 7: Sharing Password, row 8: Show Folder Sizes, row 9: App Store Icons, rows 10 and 11: Shortcuts read and change
+    if (section == 2) return 11;   // row 6: Sharing Password, row 7: Show Folder Sizes, row 8: App Store Icons, rows 9 and 10: Shortcuts read and change
     return section == 0 ? (NSInteger)_locations.count + (wq_system_areas_offered() ? 1 : 0) : 11;   // row 10: Release Notes
 }
 
@@ -11885,8 +11884,7 @@ UITabBarController *wq_windows_testing_tabs(BOOL atLaunch)
             else if (row == 7) [defaults setBool:on forKey:kWQShowFolderSizesPref];
             else if (row == 2) wq_set_keep_before_restore(on);
             else if (row == 4) { [defaults setBool:!on forKey:kWQReopenOffPref]; if (!on) [defaults removeObjectForKey:kWQLastFolderPref]; }
-            else if (row == 5) [defaults setBool:!on forKey:kWQUpdateCheckOffPref];
-            else if (row == 6) {
+            else if (row == 5) {
                 if (!wq_design_switch_allowed(weakSelf, (UISwitch *)action.sender)) return;
                 wq_set_prism_enabled(on); wq_apply_design();
             }
